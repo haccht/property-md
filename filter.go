@@ -74,6 +74,32 @@ func ValidatePatterns(patterns []string) error {
 	return nil
 }
 
+// HasGlobMeta reports whether pattern contains any path.Match glob metacharacters.
+func HasGlobMeta(pattern string) bool {
+	return strings.ContainsAny(pattern, "*?[")
+}
+
+// AllExactPatterns reports whether patterns is non-empty and none contain glob metacharacters.
+func AllExactPatterns(patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	for _, p := range patterns {
+		if HasGlobMeta(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// MatchesGroup reports whether pair matches groupFilter by exact groupId or groupName.
+func MatchesGroup(pair GroupContractPair, groupFilter string) bool {
+	if groupFilter == "" {
+		return true
+	}
+	return pair.GroupID == groupFilter || pair.GroupName == groupFilter
+}
+
 // MatchPatterns returns all patterns that match propertyName.
 // If patterns is empty, all properties match (returns nil, true).
 func MatchPatterns(propertyName string, patterns []string) ([]string, bool) {

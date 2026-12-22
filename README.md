@@ -12,8 +12,13 @@ A standalone Go CLI tool to download Akamai Property Manager XML metadata via Ak
   - `active` (default): Active version on the selected network (`-n production` or `-n staging`).
   - `latest`: Latest version of each matched property.
   - `<number>` (e.g. `121`): Specific property version number.
-- **Glob Matching**:
+- **Fast Exact Lookup**:
+  - Uses `POST /papi/v1/search/find-by-value` when exact property names are given (skips full group scanning).
+- **Glob Matching & Group Filter (`-g`)**:
   - Pass one or more property names or glob patterns (e.g. `"*.example.com"`). Omitting positional arguments targets all properties.
+  - Filter target groups by exact group ID or group name (`-g grp_12345`), with parallel group scanning.
+- **Built-in Rate-Limit Protection**:
+  - Proactively paces requests at 1.5 req/s (90 req/min, burst 10) to stay under Akamai PAPI's 100 req/min sustained limit; fails fast on HTTP `429` without retrying.
 - **Output Modes**:
   - `-d <dir>` (default `.`): Save `<property>_v<ver>.xml` into a directory (works for single or multiple matches).
   - `-o -`: Write XML directly to `stdout` for piping (e.g. `| xmllint --format -`).
@@ -46,6 +51,7 @@ Usage: property-md [OPTIONS] [PROPERTY_OR_GLOB...]
 | `-s` | `--section` | `default` | Section name in `.edgerc` |
 | `-k` | `--key` | *(unset)* | Account Switch Key (optional; e.g. `A-BC-1234567:1-2ABC`) |
 | `-e` | `--edgerc` | `~/.edgerc` | Path to `.edgerc` file |
+| `-g` | `--group` | *(unset)* | Filter groups by exact group ID or group name (e.g. `grp_12345`) |
 | `-n` | `--network` | `production` | Target network: `production` or `staging` (used with `-v active`) |
 | `-v` | `--version` | `active` | Target version: `active`, `latest`, or a positive integer (e.g. `10`) |
 | `-o` | `--output` | *(unset)* | Output file path for a single property, or `-` for `stdout` (mutually exclusive with `-d`) |
