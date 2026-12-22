@@ -12,15 +12,13 @@ import (
 
 type logger struct {
 	mu        sync.Mutex
-	out       io.Writer
-	errOut    io.Writer
+	w         io.Writer
 	verbose   bool
 	activeBar *progressbar.ProgressBar
 }
 
 var stdLog = &logger{
-	out:    os.Stderr,
-	errOut: os.Stderr,
+	w: os.Stderr,
 }
 
 func (l *logger) SetVerbose(v bool) {
@@ -35,7 +33,7 @@ func (l *logger) SetActiveBar(bar *progressbar.ProgressBar) {
 	l.activeBar = bar
 }
 
-func (l *logger) logf(w io.Writer, level, format string, args ...any) {
+func (l *logger) logf(level, format string, args ...any) {
 	ts := time.Now().Format("2006-01-02 15:04:05")
 	tag := fmt.Sprintf("[%s]", level)
 	msg := fmt.Sprintf(format, args...)
@@ -44,7 +42,7 @@ func (l *logger) logf(w io.Writer, level, format string, args ...any) {
 	if l.activeBar != nil {
 		_ = l.activeBar.Clear()
 	}
-	fmt.Fprintf(w, "%s %-7s %s\n", ts, tag, msg)
+	fmt.Fprintf(l.w, "%s %-7s %s\n", ts, tag, msg)
 }
 
 func (l *logger) Info(format string, args ...any) {
@@ -54,11 +52,11 @@ func (l *logger) Info(format string, args ...any) {
 	if !verbose {
 		return
 	}
-	l.logf(l.out, "INFO", format, args...)
+	l.logf("INFO", format, args...)
 }
 
-func (l *logger) Warn(format string, args ...any)  { l.logf(l.errOut, "WARN", format, args...) }
-func (l *logger) Error(format string, args ...any) { l.logf(l.errOut, "ERROR", format, args...) }
+func (l *logger) Warn(format string, args ...any)  { l.logf("WARN", format, args...) }
+func (l *logger) Error(format string, args ...any) { l.logf("ERROR", format, args...) }
 
 func isStderrTTY() bool {
 	fi, err := os.Stderr.Stat()

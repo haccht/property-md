@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +19,10 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 30 * time.Second
+	defaultHTTPTimeout    = 120 * time.Second
 	defaultRatePerSec     = 1.5 // 90 req/min (safely under Akamai PAPI 100 req/min sustained limit)
 	defaultRateBurst      = 10  // Allows small runs to finish without artificial delay
+	defaultHostnamesLimit = 100
 )
 
 // ErrRateLimited indicates that Akamai PAPI returned HTTP 429 Too Many Requests.
@@ -71,12 +74,6 @@ func (r *rateLimiter) Wait(ctx context.Context) error {
 	}
 }
 
-type GroupContractPair struct {
-	GroupID    string
-	GroupName  string
-	ContractID string
-}
-
 type PropertyItem struct {
 	PropertyID        string `json:"propertyId"`
 	PropertyName      string `json:"propertyName"`
@@ -87,12 +84,44 @@ type PropertyItem struct {
 	StagingVersion    *int   `json:"stagingVersion"`
 }
 
+// HasVersionInfo reports whether this PropertyItem already carries version metadata.
+func (p PropertyItem) HasVersionInfo() bool {
+	return p.LatestVersion != nil || p.ProductionVersion != nil || p.StagingVersion != nil
+}
+
 type PropertyTarget struct {
 	PropertyID   string
 	PropertyName string
 	Version      int
 	ContractID   string
 	GroupID      string
+}
+
+type accountHostnameItem struct {
+	CnameFrom    string `json:"cnameFrom"`
+	ContractID   string `json:"contractId"`
+	GroupID      string `json:"groupId"`
+	PropertyID   string `json:"propertyId"`
+	PropertyName string `json:"propertyName"`
+}
+
+type accountHostnamesPage struct {
+	Items            []accountHostnameItem `json:"items"`
+	TotalItems       int                   `json:"totalItems"`
+	CurrentItemCount int                   `json:"currentItemCount"`
+	NextLink         string                `json:"nextLink"`
+}
+
+type accountHostnamesResponse struct {
+	Hostnames  *accountHostnamesPage `json:"hostnames"`
+	Items      []accountHostnameItem `json:"items"`
+	TotalItems int                   `json:"totalItems"`
+	NextLink   string                `json:"nextLink"`
+}
+
+type GroupScope struct {
+	GroupID    string
+	ContractID string
 }
 
 type groupsResponse struct {
@@ -113,7 +142,6 @@ type propertiesResponse struct {
 
 type searchRequest struct {
 	PropertyName string `json:"propertyName,omitempty"`
-	Hostname     string `json:"hostname,omitempty"`
 }
 
 type searchResponse struct {
@@ -138,7 +166,7 @@ type PapiClient struct {
 	limiter    *rateLimiter
 }
 
-func NewPapiClient(edgercPath, section, accountKey string) (*PapiClient, error) {
+func NewPapiClient(edgercPath, section, accountKey string, workers int, timeout time.Duration) (*PapiClient, error) {
 	opts := []edgegrid.Option{
 		edgegrid.WithSection(section),
 	}
@@ -155,12 +183,23 @@ func NewPapiClient(edgercPath, section, accountKey string) (*PapiClient, error) 
 	host = strings.TrimPrefix(host, "http://")
 	host = strings.TrimRight(host, "/")
 
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = max(workers, 10)
+	transport.MaxIdleConns = max(workers*2, 20)
+
 	return &PapiClient{
 		baseURL:    "https://" + host,
 		accountKey: accountKey,
 		egConfig:   cfg,
-		httpClient: &http.Client{Timeout: defaultHTTPTimeout},
-		limiter:    newRateLimiter(defaultRatePerSec, defaultRateBurst),
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		},
+		limiter: newRateLimiter(defaultRatePerSec, defaultRateBurst),
 	}, nil
 }
 
@@ -168,21 +207,19 @@ func (c *PapiClient) AccessToken() string {
 	return c.egConfig.AccessToken
 }
 
-func (c *PapiClient) doRequest(ctx context.Context, method, path string, query url.Values, accept string, reqBody []byte) ([]byte, int, error) {
+func (c *PapiClient) doRequest(ctx context.Context, method, path string, query url.Values, accept string, reqBody []byte) ([]byte, error) {
 	if err := c.limiter.Wait(ctx); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	u, err := url.Parse(c.baseURL + path)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	q := url.Values{}
-	for k, vals := range query {
-		for _, v := range vals {
-			q.Add(k, v)
-		}
+	if query != nil {
+		q = maps.Clone(query)
 	}
 	if c.accountKey != "" {
 		q.Set("accountSwitchKey", c.accountKey)
@@ -196,7 +233,7 @@ func (c *PapiClient) doRequest(ctx context.Context, method, path string, query u
 
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("PAPI-Use-Prefixes", "true")
@@ -208,50 +245,176 @@ func (c *PapiClient) doRequest(ctx context.Context, method, path string, query u
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, err
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		var details []string
-		if v := resp.Header.Get("X-RateLimit-Limit"); v != "" {
-			details = append(details, "limit="+v)
-		}
-		if v := resp.Header.Get("X-RateLimit-Remaining"); v != "" {
-			details = append(details, "remaining="+v)
-		}
-		if v := resp.Header.Get("X-RateLimit-Next"); v != "" {
-			details = append(details, "next="+v)
-		}
-		if v := resp.Header.Get("Retry-After"); v != "" {
-			details = append(details, "retry-after="+v)
-		}
-		if len(details) > 0 {
-			return body, resp.StatusCode, fmt.Errorf("%w (%s)", ErrRateLimited, strings.Join(details, ", "))
-		}
-		return body, resp.StatusCode, ErrRateLimited
+		return nil, formatRateLimitError(resp.Header)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		preview := firstLines(string(body), 3)
-		return body, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, preview)
+		return nil, formatHTTPError(resp.StatusCode, body)
 	}
 
-	return body, resp.StatusCode, nil
+	return body, nil
 }
 
-func (c *PapiClient) searchFindByValue(ctx context.Context, reqPayload searchRequest) ([]PropertyItem, error) {
-	payload, err := json.Marshal(reqPayload)
+func formatRateLimitError(h http.Header) error {
+	var details []string
+	for _, kv := range [][2]string{
+		{"limit", "X-RateLimit-Limit"},
+		{"remaining", "X-RateLimit-Remaining"},
+		{"next", "X-RateLimit-Next"},
+		{"retry-after", "Retry-After"},
+	} {
+		if v := h.Get(kv[1]); v != "" {
+			details = append(details, kv[0]+"="+v)
+		}
+	}
+	if len(details) > 0 {
+		return fmt.Errorf("%w (%s)", ErrRateLimited, strings.Join(details, ", "))
+	}
+	return ErrRateLimited
+}
+
+// ResolveGroupScopes resolves a -g value into one or more GroupScopes.
+// If groupFilter starts with "grp_", it is returned as-is without calling /papi/v1/groups.
+// Otherwise, GET /papi/v1/groups is queried to match exact groupName and include contractIds.
+func (c *PapiClient) ResolveGroupScopes(ctx context.Context, groupFilter string) ([]GroupScope, error) {
+	if strings.HasPrefix(groupFilter, "grp_") {
+		return []GroupScope{{GroupID: groupFilter}}, nil
+	}
+
+	body, err := c.doRequest(ctx, http.MethodGet, "/papi/v1/groups", nil, "application/json", nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch groups: %w", err)
+	}
+
+	var resp groupsResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse groups JSON: %w", err)
+	}
+
+	var scopes []GroupScope
+	for _, g := range resp.Groups.Items {
+		if g.GroupID == "" || g.GroupName != groupFilter {
+			continue
+		}
+		if len(g.ContractIDs) == 0 {
+			scopes = append(scopes, GroupScope{GroupID: g.GroupID})
+			continue
+		}
+		for _, cid := range g.ContractIDs {
+			scopes = append(scopes, GroupScope{GroupID: g.GroupID, ContractID: cid})
+		}
+	}
+	if len(scopes) == 0 {
+		return nil, fmt.Errorf("group %q not found", groupFilter)
+	}
+	return scopes, nil
+}
+
+// ListAccountHostnames queries GET /papi/v1/hostnames with pagination and returns deduplicated PropertyItem stubs.
+// hostnamePattern supports server-side '*' wildcards (empty matches all active hostnames).
+// network should be "production", "staging", or "" (both networks).
+// scope is optional; when GroupID/ContractID are non-empty, results are filtered server-side.
+func (c *PapiClient) ListAccountHostnames(ctx context.Context, hostnamePattern, network string, scope GroupScope) ([]PropertyItem, error) {
+	byID := make(map[string]PropertyItem)
+	order := make([]string, 0)
+	offset := 0
+
+	for {
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(defaultHostnamesLimit))
+		q.Set("offset", strconv.Itoa(offset))
+		if hostnamePattern != "" {
+			q.Set("hostname", hostnamePattern)
+		}
+		if network != "" {
+			q.Set("network", strings.ToUpper(network))
+		}
+		if scope.GroupID != "" {
+			q.Set("groupId", scope.GroupID)
+		}
+		if scope.ContractID != "" {
+			q.Set("contractId", scope.ContractID)
+		}
+
+		body, err := c.doRequest(ctx, http.MethodGet, "/papi/v1/hostnames", q, "application/json", nil)
+		if err != nil {
+			return nil, err
+		}
+
+		var resp accountHostnamesResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return nil, fmt.Errorf("failed to parse hostnames JSON: %w", err)
+		}
+
+		var pageItems []accountHostnameItem
+		var totalItems int
+		var nextLink string
+		if resp.Hostnames != nil {
+			pageItems = resp.Hostnames.Items
+			totalItems = resp.Hostnames.TotalItems
+			nextLink = resp.Hostnames.NextLink
+		} else {
+			pageItems = resp.Items
+			totalItems = resp.TotalItems
+			nextLink = resp.NextLink
+		}
+
+		for _, h := range pageItems {
+			if h.PropertyID == "" {
+				continue
+			}
+			if _, exists := byID[h.PropertyID]; !exists {
+				name := h.PropertyName
+				if name == "" {
+					name = h.CnameFrom
+				}
+				byID[h.PropertyID] = PropertyItem{
+					PropertyID:   h.PropertyID,
+					PropertyName: name,
+					ContractID:   h.ContractID,
+					GroupID:      h.GroupID,
+				}
+				order = append(order, h.PropertyID)
+			}
+		}
+
+		if len(pageItems) == 0 {
+			break
+		}
+		offset += len(pageItems)
+		if totalItems > 0 && offset >= totalItems {
+			break
+		}
+		if totalItems == 0 && nextLink == "" && len(pageItems) < defaultHostnamesLimit {
+			break
+		}
+	}
+
+	items := make([]PropertyItem, 0, len(order))
+	for _, id := range order {
+		items = append(items, byID[id])
+	}
+	return items, nil
+}
+
+// SearchPropertyByName calls POST /papi/v1/search/find-by-value for an exact propertyName lookup.
+func (c *PapiClient) SearchPropertyByName(ctx context.Context, propertyName string) ([]PropertyItem, error) {
+	payload, err := json.Marshal(searchRequest{PropertyName: propertyName})
 	if err != nil {
 		return nil, err
 	}
 
-	body, _, err := c.doRequest(ctx, http.MethodPost, "/papi/v1/search/find-by-value", nil, "application/json", payload)
+	body, err := c.doRequest(ctx, http.MethodPost, "/papi/v1/search/find-by-value", nil, "application/json", payload)
 	if err != nil {
 		return nil, err
 	}
@@ -281,16 +444,13 @@ func (c *PapiClient) searchFindByValue(ctx context.Context, reqPayload searchReq
 		}
 		ver := v.PropertyVersion
 		if item.LatestVersion == nil || ver > *item.LatestVersion {
-			vCopy := ver
-			item.LatestVersion = &vCopy
+			item.LatestVersion = &ver
 		}
 		if strings.EqualFold(v.ProductionStatus, "ACTIVE") {
-			vCopy := ver
-			item.ProductionVersion = &vCopy
+			item.ProductionVersion = &ver
 		}
 		if strings.EqualFold(v.StagingStatus, "ACTIVE") {
-			vCopy := ver
-			item.StagingVersion = &vCopy
+			item.StagingVersion = &ver
 		}
 	}
 
@@ -301,53 +461,17 @@ func (c *PapiClient) searchFindByValue(ctx context.Context, reqPayload searchReq
 	return items, nil
 }
 
-// SearchPropertyByName searches by propertyName first, and falls back to hostname if no match is found.
-func (c *PapiClient) SearchPropertyByName(ctx context.Context, value string) ([]PropertyItem, error) {
-	items, err := c.searchFindByValue(ctx, searchRequest{PropertyName: value})
-	if err != nil || len(items) > 0 {
-		return items, err
-	}
-
-	stdLog.Info("No propertyName match for %q; retrying find-by-value with hostname...", value)
-	return c.searchFindByValue(ctx, searchRequest{Hostname: value})
-}
-
-func (c *PapiClient) FetchGroupContractPairs(ctx context.Context) ([]GroupContractPair, error) {
-	body, _, err := c.doRequest(ctx, http.MethodGet, "/papi/v1/groups", nil, "application/json", nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var resp groupsResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("failed to parse groups JSON: %w", err)
-	}
-
-	var pairs []GroupContractPair
-	for _, g := range resp.Groups.Items {
-		if g.GroupID == "" {
-			continue
-		}
-		for _, cid := range g.ContractIDs {
-			if cid == "" {
-				continue
-			}
-			pairs = append(pairs, GroupContractPair{
-				GroupID:    g.GroupID,
-				GroupName:  g.GroupName,
-				ContractID: cid,
-			})
-		}
-	}
-	return pairs, nil
-}
-
-func (c *PapiClient) FetchProperties(ctx context.Context, groupID, contractID string) ([]PropertyItem, error) {
+// FetchGroupProperties retrieves all properties (including version metadata) for a group/contract scope.
+func (c *PapiClient) FetchGroupProperties(ctx context.Context, scope GroupScope) ([]PropertyItem, error) {
 	q := url.Values{}
-	q.Set("contractId", contractID)
-	q.Set("groupId", groupID)
+	if scope.ContractID != "" {
+		q.Set("contractId", scope.ContractID)
+	}
+	if scope.GroupID != "" {
+		q.Set("groupId", scope.GroupID)
+	}
 
-	body, _, err := c.doRequest(ctx, http.MethodGet, "/papi/v1/properties", q, "application/json", nil)
+	body, err := c.doRequest(ctx, http.MethodGet, "/papi/v1/properties", q, "application/json", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +489,7 @@ func (c *PapiClient) FetchPropertyXML(ctx context.Context, target PropertyTarget
 	q.Set("contractId", target.ContractID)
 	q.Set("groupId", target.GroupID)
 
-	body, _, err := c.doRequest(ctx, http.MethodGet, path, q, "text/xml", nil)
+	body, err := c.doRequest(ctx, http.MethodGet, path, q, "text/xml", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +506,7 @@ func (c *PapiClient) FetchPropertyRulesJSON(ctx context.Context, target Property
 	q.Set("contractId", target.ContractID)
 	q.Set("groupId", target.GroupID)
 
-	body, _, err := c.doRequest(ctx, http.MethodGet, path, q, "application/json", nil)
+	body, err := c.doRequest(ctx, http.MethodGet, path, q, "application/json", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +515,23 @@ func (c *PapiClient) FetchPropertyRulesJSON(ctx context.Context, target Property
 		return nil, fmt.Errorf("non-JSON response received: %s", firstLines(string(body), 3))
 	}
 	return body, nil
+}
+
+func formatHTTPError(statusCode int, body []byte) error {
+	var problem struct {
+		Title  string `json:"title"`
+		Detail string `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &problem); err == nil && (problem.Title != "" || problem.Detail != "") {
+		if problem.Title != "" && problem.Detail != "" {
+			return fmt.Errorf("HTTP %d (%s): %s", statusCode, problem.Title, problem.Detail)
+		}
+		if problem.Detail != "" {
+			return fmt.Errorf("HTTP %d: %s", statusCode, problem.Detail)
+		}
+		return fmt.Errorf("HTTP %d: %s", statusCode, problem.Title)
+	}
+	return fmt.Errorf("HTTP %d: %s", statusCode, firstLines(string(body), 5))
 }
 
 func firstLines(s string, maxLines int) string {

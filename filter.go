@@ -1,8 +1,8 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -36,7 +36,7 @@ func (v VersionSpec) String() string {
 
 var invalidFilenameChars = regexp.MustCompile(`[/:*?"<>|\\ ]`)
 
-// ParseVersionSpec parses -v flag values: "active", "latest", or a positive integer.
+// ParseVersionSpec parses -V (--version) flag values: "active", "latest", or a positive integer.
 func ParseVersionSpec(raw string) (VersionSpec, error) {
 	s := strings.TrimSpace(strings.ToLower(raw))
 	switch s {
@@ -64,56 +64,9 @@ func ParseNetwork(raw string) (string, error) {
 	}
 }
 
-// ValidatePatterns checks that every glob pattern has valid path.Match syntax.
-func ValidatePatterns(patterns []string) error {
-	for _, p := range patterns {
-		if _, err := path.Match(p, ""); err != nil {
-			return fmt.Errorf("invalid glob pattern %q: %w", p, err)
-		}
-	}
-	return nil
-}
-
-// HasGlobMeta reports whether pattern contains any path.Match glob metacharacters.
-func HasGlobMeta(pattern string) bool {
-	return strings.ContainsAny(pattern, "*?[")
-}
-
-// AllExactPatterns reports whether patterns is non-empty and none contain glob metacharacters.
-func AllExactPatterns(patterns []string) bool {
-	if len(patterns) == 0 {
-		return false
-	}
-	for _, p := range patterns {
-		if HasGlobMeta(p) {
-			return false
-		}
-	}
-	return true
-}
-
-// MatchesGroup reports whether pair matches groupFilter by exact groupId or groupName.
-func MatchesGroup(pair GroupContractPair, groupFilter string) bool {
-	if groupFilter == "" {
-		return true
-	}
-	return pair.GroupID == groupFilter || pair.GroupName == groupFilter
-}
-
-// MatchPatterns returns all patterns that match propertyName.
-// If patterns is empty, all properties match (returns nil, true).
-func MatchPatterns(propertyName string, patterns []string) ([]string, bool) {
-	if len(patterns) == 0 {
-		return nil, true
-	}
-	var matched []string
-	for _, p := range patterns {
-		ok, err := path.Match(p, propertyName)
-		if err == nil && ok {
-			matched = append(matched, p)
-		}
-	}
-	return matched, len(matched) > 0
+// HasWildcard reports whether pattern contains the server-side wildcard character '*'.
+func HasWildcard(pattern string) bool {
+	return strings.Contains(pattern, "*")
 }
 
 // ResolveVersion determines the target version for a property based on VersionSpec and network.
@@ -150,6 +103,6 @@ func SafeFilename(propertyName string, version int, ext string) string {
 
 // IsXMLResponse performs a lightweight check that the response body is XML rather than JSON/empty.
 func IsXMLResponse(body []byte) bool {
-	trimmed := strings.TrimSpace(string(body))
-	return len(trimmed) > 0 && !strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, "<")
+	trimmed := bytes.TrimSpace(body)
+	return len(trimmed) > 0 && !bytes.HasPrefix(trimmed, []byte("{")) && bytes.Contains(trimmed, []byte("<"))
 }

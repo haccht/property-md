@@ -11,7 +11,7 @@ Guidelines for AI coding agents working on `property-md`.
 - `main.go` — CLI flag parsing (`pflag`), generic worker pool (`runPool`), property discovery, and download orchestration.
 - `ui.go` — Thread-safe `stderr` logger, TTY detection, progress bar constructors, and byte formatting.
 - `papi.go` — Akamai EdgeGrid HTTP client (`net/http` + `akamai/AkamaiOPEN-edgegrid-golang/v10/pkg/edgegrid`).
-- `filter.go` — Pure functions for `-v` / `-n` parsing, glob validation/matching (`path.Match`), version resolution, XML validation, and filename sanitization.
+- `filter.go` — Pure functions for `-V` / `-n` parsing, wildcard detection, version resolution, XML validation, and filename sanitization.
 - `go.mod` / `go.sum` — Go module dependencies (`edgegrid-golang/v10`, `spf13/pflag`, `schollz/progressbar/v3`).
 
 ## Build & Verification
@@ -26,17 +26,20 @@ go build -o property-md .
 
 1. **CLI Flag Parser**:
    - Use `github.com/spf13/pflag` to preserve flag declaration order.
-   - `-v` is reserved for `--version`; verbose logging uses the long-only flag `--verbose`.
+   - `-v` is for `--verbose`; `-V` is for `--version`; `--timeout` configures per-request HTTP timeout (default `120s`).
    - `-o` / `--output` and `-d` / `--output-dir` are mutually exclusive (enforced via `fs.Changed`).
    - `-d` defaults to `.` (current directory) and supports both single and multiple matched properties.
    - `-o <file>` requires **exactly 1** matched property (fail before downloading if 2+ match); `-o -` (`stdout`) supports single or multiple matches by concatenating each payload under a `sync.Mutex` (unordered).
    - `-j` / `--json` switches downloads from compiled Edge Metadata XML (`/versions/{ver}`) to Property Manager Rule Tree JSON (`/versions/{ver}/rules`) with `.json` filenames.
+   - `-l` / `--list` lists matched properties and target versions to `stdout` without downloading (`<propertyName> v<version>`, or JSON array when combined with `-j`); ignores `-o`/`-d` and disables progress bar.
 2. **Account Switch Key (`-k` / `--key`)**:
    - Optional. When unset/empty, `accountSwitchKey` MUST NOT be added to API query parameters.
-3. **Property Discovery, Glob Matching & Group Filter (`-g`)**:
-   - When all positional arguments are exact property names (no `*`, `?`, `[`) and `-g` is unset, use the fast path (`POST /papi/v1/search/find-by-value`) and skip `/papi/v1/groups`.
-   - When globs, no arguments, or `-g` are used, fetch `/papi/v1/groups`, filter by `-g` (exact match on `groupId` or `groupName`), and scan properties concurrently with `-w` workers.
-   - Validate all glob patterns upfront before making API calls; warn on any pattern that matches no properties.
+3. **Property Discovery (`GET /papi/v1/hostnames` + `find-by-value` fallback)**:
+   - Use `GET /papi/v1/hostnames` (paginated, with server-side `*` wildcard on `hostname`, optional `groupId`, and `network` filter when `-V active`) for all discovery, including wildcard queries and zero-argument full-account runs.
+   - For `-g` / `--group`: if the value starts with `grp_`, pass it directly as `groupId` to `/papi/v1/hostnames`; otherwise resolve exact `groupName` via `GET /papi/v1/groups`.
+   - When an exact argument (no `*`) returns 0 matches from `/papi/v1/hostnames`, fall back to `POST /papi/v1/search/find-by-value` (`propertyName`), still filtering by resolved `groupId`(s) when `-g` is set.
+   - Resolve versions in batches via `GET /papi/v1/properties?groupId=...&contractId=...` per unique `(groupId, contractId)` (skip when `-V <N>` or when version info already came from `find-by-value`).
+   - Do not reintroduce multi-group scanning (`/papi/v1/groups`).
 4. **Rate-Limit Handling**:
    - Proactively pace outgoing PAPI requests via a token bucket (1.5 req/s = 90 req/min, burst 10) to stay under Akamai PAPI's 100 req/min sustained limit.
    - Do **not** auto-retry on HTTP `429`; fail fast and surface `ErrRateLimited` with rate-limit response header details.
@@ -45,4 +48,4 @@ go build -o property-md .
    - All logs go to `stderr` with format `YYYY-MM-DD HH:MM:SS [LEVEL]` where `[LEVEL]` is left-aligned in a 7-char field (`[INFO] `, `[WARN] `, `[ERROR]`)—no spaces inside brackets.
    - `[INFO]` logs are emitted only when `--verbose` is set; `[WARN]` and `[ERROR]` are always emitted to `stderr` (clearing any active progress bar first).
    - Progress bar (`github.com/schollz/progressbar/v3`) is shown only when `!verbose && outputFile != "-" && isStderrTTY()` so it never interleaves with downstream pipe output (e.g. `jq`).
-   - Display `Access Token` (not `.edgerc` section or file path) and `Property` (not `Filter`) in startup verbose logs, and log discovered group/contract pairs.
+   - Display `Access Token`, `Version` (`active (production)` / `active (staging)` / `latest` / `v<N>`), `Filter`, `Format` (`xml` / `json` / `list` / `list (json)`), and omit optional lines (`Account Key`, `Group`) when unset.
