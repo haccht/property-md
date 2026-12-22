@@ -30,6 +30,7 @@ go build -o property-md .
    - `-o` / `--output` and `-d` / `--output-dir` are mutually exclusive (enforced via `fs.Changed`).
    - `-d` defaults to `.` (current directory) and supports both single and multiple matched properties.
    - `-o` (`<file>` or `-` for `stdout`) requires **exactly 1** matched property; fail before downloading if 2+ properties match.
+   - `-j` / `--json` switches downloads from compiled Edge Metadata XML (`/versions/{ver}`) to Property Manager Rule Tree JSON (`/versions/{ver}/rules`) with `.json` filenames.
 2. **Account Switch Key (`-k` / `--key`)**:
    - Optional. When unset/empty, `accountSwitchKey` MUST NOT be added to API query parameters.
 3. **Property Discovery, Glob Matching & Group Filter (`-g`)**:

@@ -142,10 +142,10 @@ func ResolveVersion(prop PropertyItem, spec VersionSpec, network string) (int, b
 	}
 }
 
-// SafeFilename returns a filesystem-safe XML filename for a property and version.
-func SafeFilename(propertyName string, version int) string {
+// SafeFilename returns a filesystem-safe filename for a property, version, and extension (e.g. "xml" or "json").
+func SafeFilename(propertyName string, version int, ext string) string {
 	safe := invalidFilenameChars.ReplaceAllString(propertyName, "_")
-	return fmt.Sprintf("%s_v%d.xml", safe, version)
+	return fmt.Sprintf("%s_v%d.%s", safe, version, ext)
 }
 
 // IsXMLResponse performs a lightweight check that the response body is XML rather than JSON/empty.

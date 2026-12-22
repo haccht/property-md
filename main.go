@@ -26,9 +26,24 @@ type config struct {
 	version     VersionSpec
 	outputDir   string
 	outputFile  string
+	jsonOutput  bool
 	workers     int
 	verbose     bool
 	patterns    []string
+}
+
+func (c config) formatExt() string {
+	if c.jsonOutput {
+		return "json"
+	}
+	return "xml"
+}
+
+func (c config) formatLabel() string {
+	if c.jsonOutput {
+		return "JSON"
+	}
+	return "XML"
 }
 
 func expandHome(p string) string {
@@ -59,7 +74,8 @@ func parseCLI(args []string) (config, bool, error) {
 	fs.StringVarP(&rawNetwork, "network", "n", "production", "Target network: production or staging (used with -v active)")
 	fs.StringVarP(&rawVersion, "version", "v", "active", "Target version: active, latest, or version number (e.g. 10)")
 	fs.StringVarP(&cfg.outputFile, "output", "o", "", "Output file path for a single property (mutually exclusive with -d)")
-	fs.StringVarP(&cfg.outputDir, "output-dir", "d", ".", "Output directory for XML files")
+	fs.StringVarP(&cfg.outputDir, "output-dir", "d", ".", "Output directory for downloaded files")
+	fs.BoolVarP(&cfg.jsonOutput, "json", "j", false, "Download Property Manager Rule Tree as JSON instead of XML metadata")
 	fs.IntVarP(&cfg.workers, "workers", "w", 4, "Number of concurrent download workers")
 	fs.BoolVar(&cfg.verbose, "verbose", false, "Enable verbose logging to stderr")
 	fs.BoolVarP(&showHelp, "help", "h", false, "Show this help message and exit")
@@ -377,6 +393,13 @@ func discoverByGroupScan(
 	return scannedCount, nil
 }
 
+func fetchPayload(ctx context.Context, client *PapiClient, cfg config, target PropertyTarget) ([]byte, error) {
+	if cfg.jsonOutput {
+		return client.FetchPropertyRulesJSON(ctx, target)
+	}
+	return client.FetchPropertyXML(ctx, target)
+}
+
 func downloadSingle(
 	ctx context.Context,
 	client *PapiClient,
@@ -396,15 +419,15 @@ func downloadSingle(
 	}
 
 	target := targets[0]
-	stdLog.Info("Downloading XML metadata...")
+	stdLog.Info("Downloading %s...", cfg.formatLabel())
 	var dlBar *progressbar.ProgressBar
 	if showProgress {
-		dlBar = newDownloadBar(1, cfg.outputFile == "-")
+		dlBar = newDownloadBar(1, cfg.formatLabel(), cfg.outputFile == "-")
 		dlBar.Describe(fmt.Sprintf("Downloading %s (v%d)", target.PropertyName, target.Version))
 		stdLog.SetActiveBar(dlBar)
 	}
 
-	xmlBody, err := client.FetchPropertyXML(ctx, target)
+	payload, err := fetchPayload(ctx, client, cfg, target)
 	if err != nil {
 		if dlBar != nil {
 			_ = dlBar.Clear()
@@ -420,11 +443,11 @@ func downloadSingle(
 			_ = dlBar.Finish()
 			stdLog.SetActiveBar(nil)
 		}
-		if _, err := os.Stdout.Write(xmlBody); err != nil {
-			return fmt.Errorf("failed to write XML to stdout: %w", err)
+		if _, err := os.Stdout.Write(payload); err != nil {
+			return fmt.Errorf("failed to write %s to stdout: %w", cfg.formatLabel(), err)
 		}
 		stdLog.Info("  1/1 OK   %s (%s, v%d) -> stdout (%s)",
-			target.PropertyName, target.PropertyID, target.Version, formatBytes(len(xmlBody)))
+			target.PropertyName, target.PropertyID, target.Version, formatBytes(len(payload)))
 	} else {
 		outPath := expandHome(cfg.outputFile)
 		if parent := filepath.Dir(outPath); parent != "" && parent != "." {
@@ -432,8 +455,8 @@ func downloadSingle(
 				return fmt.Errorf("failed to create parent directory for %q: %w", outPath, err)
 			}
 		}
-		if err := os.WriteFile(outPath, xmlBody, 0o644); err != nil {
-			return fmt.Errorf("failed to write XML to %q: %w", outPath, err)
+		if err := os.WriteFile(outPath, payload, 0o644); err != nil {
+			return fmt.Errorf("failed to write %s to %q: %w", cfg.formatLabel(), outPath, err)
 		}
 		if dlBar != nil {
 			_ = dlBar.Add(1)
@@ -441,7 +464,7 @@ func downloadSingle(
 			stdLog.SetActiveBar(nil)
 		}
 		stdLog.Info("  1/1 OK   %s (%s, v%d) -> %s (%s)",
-			target.PropertyName, target.PropertyID, target.Version, outPath, formatBytes(len(xmlBody)))
+			target.PropertyName, target.PropertyID, target.Version, outPath, formatBytes(len(payload)))
 	}
 
 	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
@@ -463,26 +486,27 @@ func downloadToDir(
 	}
 
 	total := len(targets)
-	stdLog.Info("Downloading XML metadata (workers=%d)...", cfg.workers)
+	stdLog.Info("Downloading %s (workers=%d)...", cfg.formatLabel(), cfg.workers)
 	var dlBar *progressbar.ProgressBar
 	if showProgress {
-		dlBar = newDownloadBar(total, false)
+		dlBar = newDownloadBar(total, cfg.formatLabel(), false)
 		stdLog.SetActiveBar(dlBar)
 	}
 
 	dlCtx, cancelDL := context.WithCancel(ctx)
 	defer cancelDL()
 
+	ext := cfg.formatExt()
 	results := runPool(dlCtx, cfg.workers, targets, func(c context.Context, target PropertyTarget) downloadResult {
-		outFile := filepath.Join(outDir, SafeFilename(target.PropertyName, target.Version))
-		xmlBody, err := client.FetchPropertyXML(c, target)
+		outFile := filepath.Join(outDir, SafeFilename(target.PropertyName, target.Version, ext))
+		payload, err := fetchPayload(c, client, cfg, target)
 		if err != nil {
 			return downloadResult{target: target, err: err}
 		}
-		if err := os.WriteFile(outFile, xmlBody, 0o644); err != nil {
+		if err := os.WriteFile(outFile, payload, 0o644); err != nil {
 			return downloadResult{target: target, err: err}
 		}
-		return downloadResult{target: target, outFile: outFile, size: len(xmlBody)}
+		return downloadResult{target: target, outFile: outFile, size: len(payload)}
 	})
 
 	success, failed, idx := 0, 0, 0
@@ -560,6 +584,7 @@ func run(ctx context.Context, cfg config) error {
 	}
 	stdLog.Info("  Network      : %s", cfg.network)
 	stdLog.Info("  Version      : %s", cfg.version.String())
+	stdLog.Info("  Format       : %s", cfg.formatExt())
 	stdLog.Info("  Property     : %s", filterDisplay)
 	stdLog.Info("  Output       : %s", outputDisplay)
 	stdLog.Info("  Workers      : %d", cfg.workers)

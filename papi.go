@@ -376,6 +376,23 @@ func (c *PapiClient) FetchPropertyXML(ctx context.Context, target PropertyTarget
 	return body, nil
 }
 
+func (c *PapiClient) FetchPropertyRulesJSON(ctx context.Context, target PropertyTarget) ([]byte, error) {
+	path := fmt.Sprintf("/papi/v1/properties/%s/versions/%d/rules", target.PropertyID, target.Version)
+	q := url.Values{}
+	q.Set("contractId", target.ContractID)
+	q.Set("groupId", target.GroupID)
+
+	body, _, err := c.doRequest(ctx, http.MethodGet, path, q, "application/json", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if !json.Valid(body) {
+		return nil, fmt.Errorf("non-JSON response received: %s", firstLines(string(body), 3))
+	}
+	return body, nil
+}
+
 func firstLines(s string, maxLines int) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	if len(lines) > maxLines {

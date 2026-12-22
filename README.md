@@ -20,9 +20,10 @@ A standalone Go CLI tool to download Akamai Property Manager XML metadata via Ak
 - **Built-in Rate-Limit Protection**:
   - Proactively paces requests at 1.5 req/s (90 req/min, burst 10) to stay under Akamai PAPI's 100 req/min sustained limit; fails fast on HTTP `429` without retrying.
 - **Output Modes**:
-  - `-d <dir>` (default `.`): Save `<property>_v<ver>.xml` into a directory (works for single or multiple matches).
-  - `-o -`: Write XML directly to `stdout` for piping (e.g. `| xmllint --format -`).
-  - `-o <file>`: Write XML to a specific file path.
+  - `-d <dir>` (default `.`): Save `<property>_v<ver>.xml` (or `.json` with `--json`) into a directory (works for single or multiple matches).
+  - `-o -`: Write XML (or JSON) directly to `stdout` for piping (e.g. `| xmllint --format -` or `| jq .`).
+  - `-o <file>`: Write output to a specific file path.
+  - `--json`: Download Property Manager Rule Tree JSON (`/rules`) instead of compiled Edge Metadata XML.
 - **Concurrent Downloads & Clean Terminal UX**:
   - Configurable worker pool (`-w`).
 
@@ -55,7 +56,8 @@ Usage: property-md [OPTIONS] [PROPERTY_OR_GLOB...]
 | `-n` | `--network` | `production` | Target network: `production` or `staging` (used with `-v active`) |
 | `-v` | `--version` | `active` | Target version: `active`, `latest`, or a positive integer (e.g. `10`) |
 | `-o` | `--output` | *(unset)* | Output file path for a single property, or `-` for `stdout` (mutually exclusive with `-d`) |
-| `-d` | `--output-dir` | `.` | Output directory for XML files |
+| `-d` | `--output-dir` | `.` | Output directory for downloaded files |
+| `-j` | `--json` | `false` | Download Property Manager Rule Tree as JSON instead of XML metadata |
 | `-w` | `--workers` | `4` | Number of concurrent download workers |
 | | `--verbose` | `false` | Enable verbose timestamped logging to `stderr` (disables progress bar) |
 | `-h` | `--help` | - | Show help message and exit |

@@ -78,10 +78,10 @@ func newSpinnerBar(description string) *progressbar.ProgressBar {
 	)
 }
 
-func newDownloadBar(total int, clearOnFinish bool) *progressbar.ProgressBar {
+func newDownloadBar(total int, formatLabel string, clearOnFinish bool) *progressbar.ProgressBar {
 	opts := []progressbar.Option{
 		progressbar.OptionSetWriter(os.Stderr),
-		progressbar.OptionSetDescription("Downloading XML"),
+		progressbar.OptionSetDescription("Downloading " + formatLabel),
 		progressbar.OptionShowCount(),
 		progressbar.OptionSetPredictTime(true),
 		progressbar.OptionThrottle(65 * time.Millisecond),
