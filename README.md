@@ -21,7 +21,7 @@ A standalone Go CLI tool to download Akamai Property Manager XML metadata via Ak
   - Proactively paces requests at 1.5 req/s (90 req/min, burst 10) to stay under Akamai PAPI's 100 req/min sustained limit; fails fast on HTTP `429` without retrying.
 - **Output Modes**:
   - `-d <dir>` (default `.`): Save `<property>_v<ver>.xml` (or `.json` with `--json`) into a directory (works for single or multiple matches).
-  - `-o -`: Write XML (or JSON) directly to `stdout` for piping (e.g. `| xmllint --format -` or `| jq .`).
+  - `-o -`: Write XML (or JSON) directly to `stdout` for piping (concatenates outputs when multiple properties match).
   - `-o <file>`: Write output to a specific file path.
   - `--json`: Download Property Manager Rule Tree JSON (`/rules`) instead of compiled Edge Metadata XML.
 - **Concurrent Downloads & Clean Terminal UX**:

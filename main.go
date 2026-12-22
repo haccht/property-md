@@ -400,7 +400,88 @@ func fetchPayload(ctx context.Context, client *PapiClient, cfg config, target Pr
 	return client.FetchPropertyXML(ctx, target)
 }
 
-func downloadSingle(
+func downloadToStdout(
+	ctx context.Context,
+	client *PapiClient,
+	cfg config,
+	targets []PropertyTarget,
+	showProgress bool,
+	startTime time.Time,
+) error {
+	total := len(targets)
+	stdLog.Info("Downloading %s to stdout (workers=%d)...", cfg.formatLabel(), cfg.workers)
+	var dlBar *progressbar.ProgressBar
+	if showProgress {
+		dlBar = newDownloadBar(total, cfg.formatLabel(), true)
+		stdLog.SetActiveBar(dlBar)
+	}
+
+	dlCtx, cancelDL := context.WithCancel(ctx)
+	defer cancelDL()
+
+	var stdoutMu sync.Mutex
+	results := runPool(dlCtx, cfg.workers, targets, func(c context.Context, target PropertyTarget) downloadResult {
+		payload, err := fetchPayload(c, client, cfg, target)
+		if err != nil {
+			return downloadResult{target: target, err: err}
+		}
+
+		stdoutMu.Lock()
+		_, writeErr := os.Stdout.Write(payload)
+		if writeErr == nil && len(payload) > 0 && payload[len(payload)-1] != '\n' {
+			_, writeErr = os.Stdout.Write([]byte{'\n'})
+		}
+		stdoutMu.Unlock()
+
+		if writeErr != nil {
+			return downloadResult{target: target, err: fmt.Errorf("failed to write %s to stdout: %w", cfg.formatLabel(), writeErr)}
+		}
+		return downloadResult{target: target, outFile: "stdout", size: len(payload)}
+	})
+
+	success, failed, idx := 0, 0, 0
+	var rateLimitErr error
+	for res := range results {
+		idx++
+		if res.err != nil {
+			if errors.Is(res.err, ErrRateLimited) {
+				if rateLimitErr == nil {
+					rateLimitErr = res.err
+					cancelDL()
+				}
+				continue
+			}
+			if errors.Is(res.err, context.Canceled) && rateLimitErr != nil {
+				continue
+			}
+			stdLog.Warn("  %d/%d FAIL %s (%s, v%d): %v",
+				idx, total, res.target.PropertyName, res.target.PropertyID, res.target.Version, res.err)
+			failed++
+		} else {
+			stdLog.Info("  %d/%d OK   %s (%s, v%d) -> stdout (%s)",
+				idx, total, res.target.PropertyName, res.target.PropertyID, res.target.Version, formatBytes(res.size))
+			success++
+		}
+		if dlBar != nil {
+			_ = dlBar.Add(1)
+		}
+	}
+
+	if dlBar != nil {
+		_ = dlBar.Finish()
+		stdLog.SetActiveBar(nil)
+	}
+
+	if rateLimitErr != nil {
+		return rateLimitErr
+	}
+
+	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
+	stdLog.Info("Completed in %s: %d succeeded, %d failed (output: stdout)", elapsed, success, failed)
+	return nil
+}
+
+func downloadSingleFile(
 	ctx context.Context,
 	client *PapiClient,
 	cfg config,
@@ -414,7 +495,7 @@ func downloadSingle(
 		for _, t := range targets {
 			names = append(names, t.PropertyName)
 		}
-		return fmt.Errorf("output %q requires exactly 1 matched property, but %d matched (%s); use -d <dir> for multiple properties",
+		return fmt.Errorf("output %q requires exactly 1 matched property, but %d matched (%s); use -d <dir> or -o - for multiple properties",
 			cfg.outputFile, len(targets), strings.Join(names, ", "))
 	}
 
@@ -422,7 +503,7 @@ func downloadSingle(
 	stdLog.Info("Downloading %s...", cfg.formatLabel())
 	var dlBar *progressbar.ProgressBar
 	if showProgress {
-		dlBar = newDownloadBar(1, cfg.formatLabel(), cfg.outputFile == "-")
+		dlBar = newDownloadBar(1, cfg.formatLabel(), false)
 		dlBar.Describe(fmt.Sprintf("Downloading %s (v%d)", target.PropertyName, target.Version))
 		stdLog.SetActiveBar(dlBar)
 	}
@@ -437,35 +518,22 @@ func downloadSingle(
 			target.PropertyName, target.PropertyID, target.Version, err)
 	}
 
-	if cfg.outputFile == "-" {
-		if dlBar != nil {
-			_ = dlBar.Add(1)
-			_ = dlBar.Finish()
-			stdLog.SetActiveBar(nil)
+	outPath := expandHome(cfg.outputFile)
+	if parent := filepath.Dir(outPath); parent != "" && parent != "." {
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return fmt.Errorf("failed to create parent directory for %q: %w", outPath, err)
 		}
-		if _, err := os.Stdout.Write(payload); err != nil {
-			return fmt.Errorf("failed to write %s to stdout: %w", cfg.formatLabel(), err)
-		}
-		stdLog.Info("  1/1 OK   %s (%s, v%d) -> stdout (%s)",
-			target.PropertyName, target.PropertyID, target.Version, formatBytes(len(payload)))
-	} else {
-		outPath := expandHome(cfg.outputFile)
-		if parent := filepath.Dir(outPath); parent != "" && parent != "." {
-			if err := os.MkdirAll(parent, 0o755); err != nil {
-				return fmt.Errorf("failed to create parent directory for %q: %w", outPath, err)
-			}
-		}
-		if err := os.WriteFile(outPath, payload, 0o644); err != nil {
-			return fmt.Errorf("failed to write %s to %q: %w", cfg.formatLabel(), outPath, err)
-		}
-		if dlBar != nil {
-			_ = dlBar.Add(1)
-			_ = dlBar.Finish()
-			stdLog.SetActiveBar(nil)
-		}
-		stdLog.Info("  1/1 OK   %s (%s, v%d) -> %s (%s)",
-			target.PropertyName, target.PropertyID, target.Version, outPath, formatBytes(len(payload)))
 	}
+	if err := os.WriteFile(outPath, payload, 0o644); err != nil {
+		return fmt.Errorf("failed to write %s to %q: %w", cfg.formatLabel(), outPath, err)
+	}
+	if dlBar != nil {
+		_ = dlBar.Add(1)
+		_ = dlBar.Finish()
+		stdLog.SetActiveBar(nil)
+	}
+	stdLog.Info("  1/1 OK   %s (%s, v%d) -> %s (%s)",
+		target.PropertyName, target.PropertyID, target.Version, outPath, formatBytes(len(payload)))
 
 	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
 	stdLog.Info("Completed in %s: 1 succeeded, 0 failed (output: %s)", elapsed, outputDisplay)
@@ -554,7 +622,7 @@ func downloadToDir(
 func run(ctx context.Context, cfg config) error {
 	startTime := time.Now()
 	stdLog.SetVerbose(cfg.verbose)
-	showProgress := !cfg.verbose && isStderrTTY()
+	showProgress := !cfg.verbose && cfg.outputFile != "-" && isStderrTTY()
 
 	client, err := NewPapiClient(cfg.edgercPath, cfg.section, cfg.accountKey)
 	if err != nil {
@@ -620,8 +688,11 @@ func run(ctx context.Context, cfg config) error {
 
 	stdLog.Info("Matched %d properties (out of %d scanned)", len(targets), scannedCount)
 
+	if cfg.outputFile == "-" {
+		return downloadToStdout(ctx, client, cfg, targets, showProgress, startTime)
+	}
 	if cfg.outputFile != "" {
-		return downloadSingle(ctx, client, cfg, targets, showProgress, outputDisplay, startTime)
+		return downloadSingleFile(ctx, client, cfg, targets, showProgress, outputDisplay, startTime)
 	}
 	return downloadToDir(ctx, client, cfg, targets, showProgress, startTime)
 }
