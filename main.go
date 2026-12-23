@@ -785,8 +785,10 @@ func downloadToStdout(
 		return rl.err
 	}
 
-	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
-	stdLog.Info("Completed in %s: %d succeeded, %d failed (output: stdout)", elapsed, success, failed)
+	if failed > 0 {
+		elapsed := time.Since(startTime).Round(100 * time.Millisecond)
+		stdLog.Warn("Completed in %s: %d succeeded, %d failed (output: stdout)", elapsed, success, failed)
+	}
 	return nil
 }
 
@@ -796,8 +798,6 @@ func downloadSingleFile(
 	cfg config,
 	targets []PropertyTarget,
 	showProgress bool,
-	outputDisplay string,
-	startTime time.Time,
 ) error {
 	if len(targets) > 1 {
 		names := make([]string, 0, len(targets))
@@ -843,9 +843,6 @@ func downloadSingleFile(
 	}
 	stdLog.Info("  1/1 OK   %s (%s, v%d) -> %s (%s)",
 		target.PropertyName, target.PropertyID, target.Version, outPath, formatBytes(len(payload)))
-
-	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
-	stdLog.Info("Completed in %s: 1 succeeded, 0 failed (output: %s)", elapsed, outputDisplay)
 	return nil
 }
 
@@ -916,8 +913,10 @@ func downloadToDir(
 		return rl.err
 	}
 
-	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
-	stdLog.Info("Completed in %s: %d succeeded, %d failed (output: %s)", elapsed, success, failed, cfg.outputDir)
+	if failed > 0 {
+		elapsed := time.Since(startTime).Round(100 * time.Millisecond)
+		stdLog.Warn("Completed in %s: %d succeeded, %d failed (output: %s)", elapsed, success, failed, cfg.outputDir)
+	}
 	return nil
 }
 
@@ -979,14 +978,8 @@ func writeTargetList(w io.Writer, jsonOutput bool, targets []PropertyTarget) err
 	return nil
 }
 
-func printTargetList(cfg config, targets []PropertyTarget, startTime time.Time) error {
-	if err := writeTargetList(os.Stdout, cfg.jsonOutput, targets); err != nil {
-		return err
-	}
-
-	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
-	stdLog.Info("Completed in %s: listed %d %s", elapsed, len(targets), plural(len(targets), "property", "properties"))
-	return nil
+func printTargetList(cfg config, targets []PropertyTarget) error {
+	return writeTargetList(os.Stdout, cfg.jsonOutput, targets)
 }
 
 func run(ctx context.Context, cfg config) error {
@@ -1046,13 +1039,13 @@ func run(ctx context.Context, cfg config) error {
 	stdLog.Info("Matched %d %s", len(targets), plural(len(targets), "property", "properties"))
 
 	if cfg.listOnly {
-		return printTargetList(cfg, targets, startTime)
+		return printTargetList(cfg, targets)
 	}
 	if cfg.outputFile == "-" {
 		return downloadToStdout(ctx, client, cfg, targets, showProgress, startTime)
 	}
 	if cfg.outputFile != "" {
-		return downloadSingleFile(ctx, client, cfg, targets, showProgress, outputDisplay, startTime)
+		return downloadSingleFile(ctx, client, cfg, targets, showProgress)
 	}
 	return downloadToDir(ctx, client, cfg, targets, showProgress, startTime)
 }
