@@ -13,11 +13,10 @@ A standalone Go CLI tool to download Akamai Property Manager XML metadata via Ak
   - `staging`: Active version on the staging network.
   - `latest`: Latest version of each matched property.
   - `<number>` (e.g. `121`): Specific property version number.
-- **Fast Account-Wide Discovery**:
-  - Uses `GET /papi/v1/hostnames` (server-side `*` wildcard filtering, optional `groupId`, paginated across the account) without scanning every group.
-  - Supports `-g` / `--group`: passes `grp_*` IDs directly to `/papi/v1/hostnames`, or resolves exact group names via `GET /papi/v1/groups`.
-  - Exact arguments that do not match an active hostname automatically fall back to `POST /papi/v1/search/find-by-value` (`propertyName`).
-  - Omitting positional arguments targets all active properties in the account.
+- **Search Modes (Hostname vs. Property Name)**:
+  - **Hostname search (default)**: Uses `GET /papi/v1/hostnames` (fast, account-wide, server-side `*` wildcard filtering, optional `-g` / `--group`). **Note: Only active hostnames are matched — inactive properties (never activated or deactivated on both networks) will not appear in this mode.**
+  - **Property name search (`-p` / `--property`)**: Searches by property name and **includes inactive properties**. Exact names use `POST /papi/v1/search/find-by-value`; `*` wildcards or zero-argument runs scan `GET /papi/v1/properties` per group (combine with `-g` to limit scope; a warning is shown when scanning many groups without `-g`).
+  - Omitting positional arguments targets all active hostnames (or all properties when `-p` is set).
 - **Built-in Rate-Limit Protection**:
   - Proactively paces requests at 1.5 req/s (90 req/min, burst 10) to stay under Akamai PAPI's 100 req/min sustained limit; fails fast on HTTP `429` without retrying.
 - **Output Modes**:
@@ -44,7 +43,7 @@ go install .
 ## Usage
 
 ```text
-Usage: property-md [OPTIONS] [PROPERTY_OR_GLOB...]
+Usage: property-md [OPTIONS] [HOSTNAME_OR_PROPERTY...]
 ```
 
 ### Options
@@ -55,6 +54,7 @@ Usage: property-md [OPTIONS] [PROPERTY_OR_GLOB...]
 | `-k` | `--key` | *(unset)* | Account Switch Key (optional; e.g. `A-BC-1234567:1-2ABC`) |
 | `-e` | `--edgerc` | `~/.edgerc` | Path to `.edgerc` file |
 | `-g` | `--group` | *(unset)* | Filter by group ID (`grp_...`) or exact group name |
+| `-p` | `--property` | `false` | Search by property name instead of active hostname (includes inactive properties) |
 | `-V` | `--version` | `production` | Target version: `production`, `staging`, `latest`, or a positive integer (e.g. `10`) |
 | `-o` | `--output` | *(unset)* | Output file path for a single property, or `-` for `stdout` (mutually exclusive with `-d`) |
 | `-d` | `--output-dir` | `.` | Output directory for downloaded files |
@@ -67,7 +67,7 @@ Usage: property-md [OPTIONS] [PROPERTY_OR_GLOB...]
 
 ## Examples
 
-Download active production XML for a single property into the current directory (`./app.example.com_v<ver>.xml`):
+Download active production XML for a single active hostname into the current directory (`./app.example.com_v<ver>.xml`):
 
 ```bash
 property-md -s default app.example.com
@@ -91,10 +91,16 @@ Save a single property to a custom file path:
 property-md -s default -o /path/to/custom.xml app.example.com
 ```
 
-Download the latest version of multiple properties matching globs into a directory:
+Download the latest version of multiple active hostnames matching wildcards into a directory:
 
 ```bash
 property-md -s default -d ./out -V latest "*.example.com" www.example.org
+```
+
+List properties by property name (including inactive properties) with wildcard matching inside a group:
+
+```bash
+property-md -s default -p -g "My Group" -l "my-prop-*"
 ```
 
 Run with verbose logging:

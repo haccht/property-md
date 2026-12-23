@@ -27,7 +27,8 @@ go build -o property-md .
 
 1. **CLI Flag Parser**:
    - Use `github.com/spf13/pflag` to preserve flag declaration order.
-   - `-v` is for `--verbose`; `-V` is for `--version` (`production` default, `staging`, `latest`, or `<N>`, plus shorthand aliases like `prod`/`prd`/`p` and `stage`/`stag`/`stg`/`s`); `--timeout` configures per-request HTTP timeout (default `120s`).
+   - `-v` is for `--verbose`; `-V` is for `--version` (`production` default, `staging`, `latest`, or `<N>`/`v<N>`, plus shorthand aliases like `prod`/`prd`/`p` and `stage`/`stag`/`stg`/`s`); `--timeout` configures per-request HTTP timeout (default `120s`).
+   - `-p` / `--property` switches discovery from active hostname search (default) to property name search (includes inactive properties).
    - `-o` / `--output` and `-d` / `--output-dir` are mutually exclusive (enforced via `fs.Changed`).
    - `-d` defaults to `.` (current directory) and supports both single and multiple matched properties.
    - `-o <file>` requires **exactly 1** matched property (fail before downloading if 2+ match); `-o -` (`stdout`) supports single or multiple matches by concatenating each payload under a `sync.Mutex` (unordered).
@@ -35,12 +36,13 @@ go build -o property-md .
    - `-l` / `--list` lists matched properties and their `PROD` / `STAG` / `LATEST` versions to `stdout` without downloading (aligned table with `PROPERTY  PROD  STAG  LATEST` header and `-` for missing versions, or JSON array with nullable `productionVersion`/`stagingVersion`/`latestVersion` when combined with `-j`); ignores `-V`/`-o`/`-d` and disables progress bar.
 2. **Account Switch Key (`-k` / `--key`)**:
    - Optional. When unset/empty, `accountSwitchKey` MUST NOT be added to API query parameters.
-3. **Property Discovery (`GET /papi/v1/hostnames` + `find-by-value` fallback)**:
-   - Use `GET /papi/v1/hostnames` (paginated, with server-side `*` wildcard on `hostname`, optional `groupId`, and `network` filter when downloading with `-V production` / `-V staging`; no `network` filter in `-l` mode) for all discovery, including wildcard queries and zero-argument full-account runs.
-   - For `-g` / `--group`: if the value starts with `grp_`, pass it directly as `groupId` to `/papi/v1/hostnames`; otherwise resolve exact `groupName` via `GET /papi/v1/groups`.
-   - When an exact argument (no `*`) returns 0 matches from `/papi/v1/hostnames`, fall back to `POST /papi/v1/search/find-by-value` (`propertyName`), still filtering by resolved `groupId`(s) when `-g` is set.
-   - Resolve versions in batches via `GET /papi/v1/properties?groupId=...&contractId=...` per unique `(groupId, contractId)` (skip when downloading with `-V <N>` or when version info already came from `find-by-value`; always resolve in `-l` mode when version info is absent).
-   - Do not reintroduce multi-group scanning (`/papi/v1/groups`).
+3. **Property Discovery (Default Hostname Mode vs. `-p`/`--property` Mode)**:
+   - **Default (Hostname mode)**: Use `GET /papi/v1/hostnames` only (paginated, server-side `*` wildcard on `hostname`, optional `groupId`, and `network` filter when downloading with `-V production` / `-V staging`; no `network` filter in `-l` mode). Do **not** implicitly fall back to `find-by-value`; on zero matches, warn and suggest `-p`/`--property`. Resolve versions in batches via `GET /papi/v1/properties?groupId=...&contractId=...` per unique `(groupId, contractId)` (skip when downloading with `-V <N>`; always resolve in `-l` mode).
+   - **Property name mode (`-p` / `--property`)**: Includes inactive properties.
+     - Exact name(s) only (no `*` and ≥1 arg): use `POST /papi/v1/search/find-by-value` (`propertyName`), filtering by `-g` when set.
+     - Wildcard (`*`) or zero-argument run: resolve `(groupId, contractId)` scopes via `GET /papi/v1/groups` (filtered by `-g` when set; if `-g` is unset and scopes exceed `defaultRateBurst`, emit a `[WARN]` with estimated time and `-g` recommendation), fetch via `GET /papi/v1/properties`, and filter locally with case-insensitive `MatchWildcard`.
+   - For `-g` / `--group`: skip `/papi/v1/groups` when the value starts with `grp_` and `contractId` is not required (hostname mode and exact `-p` lookup); query `/papi/v1/groups` when resolving `groupName` or when `contractIds` are required for `/papi/v1/properties`.
+   - When a target `-V` version does not exist on a matched property, include `(available: ...)` in the `[WARN]` log via `FormatAvailableVersions`.
 4. **Rate-Limit Handling**:
    - Proactively pace outgoing PAPI requests via a token bucket (1.5 req/s = 90 req/min, burst 10) to stay under Akamai PAPI's 100 req/min sustained limit.
    - Do **not** auto-retry on HTTP `429`; fail fast and surface `ErrRateLimited` with rate-limit response header details.
@@ -49,4 +51,4 @@ go build -o property-md .
    - All logs go to `stderr` with format `YYYY-MM-DD HH:MM:SS [LEVEL]` where `[LEVEL]` is left-aligned in a 7-char field (`[INFO] `, `[WARN] `, `[ERROR]`)—no spaces inside brackets.
    - `[INFO]` logs are emitted only when `--verbose` is set; `[WARN]` and `[ERROR]` are always emitted to `stderr` (clearing any active progress bar first).
    - Progress bar (`github.com/schollz/progressbar/v3`) is shown only when `!verbose && !listOnly && outputFile != "-" && isStderrTTY()` so it never interleaves with downstream pipe output (e.g. `jq`).
-   - Display `Access Token`, `Version` (`production` / `staging` / `latest` / `v<N>`, omitted in `-l` mode), `Filter`, `Format` (`xml` / `json` / `list` / `list (json)`), and omit optional lines (`Account Key`, `Group`) when unset.
+   - Display `Access Token`, `Search Mode`, `Version` (`production` / `staging` / `latest` / `v<N>`, omitted in `-l` mode), `Filter`, `Format` (`xml` / `json` / `list` / `list (json)`), and omit optional lines (`Account Key`, `Group`) when unset.

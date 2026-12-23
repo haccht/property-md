@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,19 +23,20 @@ import (
 )
 
 type config struct {
-	section     string
-	accountKey  string
-	edgercPath  string
-	groupFilter string
-	version     VersionSpec
-	outputDir   string
-	outputFile  string
-	jsonOutput  bool
-	listOnly    bool
-	workers     int
-	timeout     time.Duration
-	verbose     bool
-	patterns    []string
+	section        string
+	accountKey     string
+	edgercPath     string
+	groupFilter    string
+	propertySearch bool
+	version        VersionSpec
+	outputDir      string
+	outputFile     string
+	jsonOutput     bool
+	listOnly       bool
+	workers        int
+	timeout        time.Duration
+	verbose        bool
+	patterns       []string
 }
 
 func (c config) formatExt() string {
@@ -76,6 +78,13 @@ func (c config) formatDisplay() string {
 	return c.formatExt()
 }
 
+func (c config) searchModeDisplay() string {
+	if c.propertySearch {
+		return "property (all, including inactive)"
+	}
+	return "hostname (active only)"
+}
+
 func plural(n int, singular, pluralForm string) string {
 	if n == 1 {
 		return singular
@@ -107,6 +116,7 @@ func parseCLI(args []string) (config, bool, error) {
 	fs.StringVarP(&cfg.accountKey, "key", "k", "", "Account Switch Key (optional; e.g. A-BC-1234567:1-2ABC)")
 	fs.StringVarP(&cfg.edgercPath, "edgerc", "e", "~/.edgerc", "Path to .edgerc file")
 	fs.StringVarP(&cfg.groupFilter, "group", "g", "", "Filter by group ID (grp_...) or exact group name")
+	fs.BoolVarP(&cfg.propertySearch, "property", "p", false, "Search by property name instead of active hostname (includes inactive properties)")
 	fs.StringVarP(&rawVersion, "version", "V", "production", "Target version: production, staging, latest, or version number (e.g. 10)")
 	fs.StringVarP(&cfg.outputFile, "output", "o", "", "Output file path for a single property, or '-' for stdout (mutually exclusive with -d)")
 	fs.StringVarP(&cfg.outputDir, "output-dir", "d", ".", "Output directory for downloaded files")
@@ -124,12 +134,14 @@ func parseCLI(args []string) (config, bool, error) {
 		}
 		fmt.Fprintf(out, "Usage: %s [OPTIONS] [HOSTNAME_OR_PROPERTY...]\n\n", filepath.Base(os.Args[0]))
 		fmt.Fprintln(out, "Download Akamai property XML metadata (or Rule Tree JSON) via EdgeGrid PAPI.")
-		fmt.Fprintln(out, "Supports '*' wildcards on active hostnames; exact arguments also fall back to property name lookup.")
-		fmt.Fprintln(out, "If no arguments are specified, all active properties in the account are targeted.")
+		fmt.Fprintln(out, "By default, searches active hostnames (supports '*' wildcards; inactive properties are not matched).")
+		fmt.Fprintln(out, "Use -p/--property to search by property name instead (includes inactive properties; supports '*' wildcards).")
+		fmt.Fprintln(out, "If no arguments are specified, all active hostnames (or all properties with -p) are targeted.")
 		fmt.Fprintln(out, "\nExamples:")
 		fmt.Fprintln(out, "  property-md -s default app.example.com")
 		fmt.Fprintln(out, "  property-md -s default -o - app.example.com | xmllint --format -")
 		fmt.Fprintln(out, "  property-md -s default -d ./out -V latest \"*.example.com\"")
+		fmt.Fprintln(out, "  property-md -s default -p -l \"my-prop-*\"")
 		fmt.Fprintln(out, "\nOptions:")
 		fs.SetOutput(out)
 		fs.PrintDefaults()
@@ -245,6 +257,66 @@ type groupPropsResult struct {
 	err   error
 }
 
+func sortTargets(targets []PropertyTarget) {
+	slices.SortFunc(targets, func(a, b PropertyTarget) int {
+		if c := cmp.Compare(a.PropertyName, b.PropertyName); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.PropertyID, b.PropertyID)
+	})
+}
+
+func resolveTargetsFromItems(items map[string]PropertyItem, cfg config) []PropertyTarget {
+	targets := make([]PropertyTarget, 0, len(items))
+	for _, item := range items {
+		if cfg.listOnly {
+			targets = append(targets, targetFromItem(item, 0))
+			continue
+		}
+		ver, ok := ResolveVersion(item, cfg.version)
+		if !ok {
+			stdLog.Warn("Property %q has no %s version (available: %s)",
+				item.PropertyName, cfg.version.String(), FormatAvailableVersions(item))
+			continue
+		}
+		targets = append(targets, targetFromItem(item, ver))
+	}
+	sortTargets(targets)
+	return targets
+}
+
+func resolveOptionalGroup(
+	ctx context.Context,
+	client *PapiClient,
+	groupFilter string,
+	requireContracts bool,
+	bar *progressbar.ProgressBar,
+) ([]GroupScope, map[string]bool, error) {
+	if groupFilter == "" {
+		return []GroupScope{{}}, nil, nil
+	}
+	if bar != nil {
+		bar.Describe("Resolving group...")
+	}
+	stdLog.Info("Resolving group %q...", groupFilter)
+	resolved, err := client.ResolveGroupScopes(ctx, groupFilter, requireContracts)
+	if err != nil {
+		return nil, nil, err
+	}
+	allowedGroups := make(map[string]bool, len(resolved))
+	labels := make([]string, 0, len(resolved))
+	for _, sc := range resolved {
+		allowedGroups[sc.GroupID] = true
+		if sc.ContractID != "" {
+			labels = append(labels, sc.GroupID+"/"+sc.ContractID)
+		} else {
+			labels = append(labels, sc.GroupID)
+		}
+	}
+	stdLog.Info("Resolved group %q -> %s", groupFilter, strings.Join(labels, ", "))
+	return resolved, allowedGroups, nil
+}
+
 func discoverProperties(
 	ctx context.Context,
 	client *PapiClient,
@@ -253,7 +325,11 @@ func discoverProperties(
 ) ([]PropertyTarget, error) {
 	var bar *progressbar.ProgressBar
 	if showProgress {
-		bar = newSpinnerBar("Searching hostnames...")
+		desc := "Searching hostnames..."
+		if cfg.propertySearch {
+			desc = "Searching properties..."
+		}
+		bar = newSpinnerBar(desc)
 		stdLog.SetActiveBar(bar)
 	}
 	defer func() {
@@ -263,30 +339,21 @@ func discoverProperties(
 		}
 	}()
 
-	// Resolve optional -g filter into GroupScope(s) (skipping /papi/v1/groups if already grp_*).
-	scopes := []GroupScope{{}}
-	allowedGroups := map[string]bool(nil)
-	if cfg.groupFilter != "" {
-		if bar != nil {
-			bar.Describe("Resolving group...")
-		}
-		stdLog.Info("Resolving group %q...", cfg.groupFilter)
-		resolved, err := client.ResolveGroupScopes(ctx, cfg.groupFilter)
-		if err != nil {
-			return nil, err
-		}
-		scopes = resolved
-		allowedGroups = make(map[string]bool, len(resolved))
-		labels := make([]string, 0, len(resolved))
-		for _, sc := range resolved {
-			allowedGroups[sc.GroupID] = true
-			if sc.ContractID != "" {
-				labels = append(labels, sc.GroupID+"/"+sc.ContractID)
-			} else {
-				labels = append(labels, sc.GroupID)
-			}
-		}
-		stdLog.Info("Resolved group %q -> %s", cfg.groupFilter, strings.Join(labels, ", "))
+	if cfg.propertySearch {
+		return discoverByPropertyName(ctx, client, cfg, bar)
+	}
+	return discoverByHostname(ctx, client, cfg, bar)
+}
+
+func discoverByHostname(
+	ctx context.Context,
+	client *PapiClient,
+	cfg config,
+	bar *progressbar.ProgressBar,
+) ([]PropertyTarget, error) {
+	scopes, _, err := resolveOptionalGroup(ctx, client, cfg.groupFilter, false, bar)
+	if err != nil {
+		return nil, err
 	}
 
 	// Filter by network at /papi/v1/hostnames when targeting active production/staging versions.
@@ -301,7 +368,6 @@ func discoverProperties(
 		}
 	}
 
-	// Build (pattern, scope) jobs and execute them in parallel.
 	patterns := cfg.patterns
 	if len(patterns) == 0 {
 		patterns = []string{""}
@@ -361,63 +427,9 @@ func discoverProperties(
 		}
 	}
 
-	// For unmatched exact arguments (no '*'), fall back to find-by-value (propertyName).
-	var fallbackNames []string
 	for _, pat := range cfg.patterns {
 		if !matchedPattern[pat] {
-			if HasWildcard(pat) {
-				stdLog.Warn("No match found for %q", pat)
-			} else {
-				fallbackNames = append(fallbackNames, pat)
-			}
-		}
-	}
-
-	if len(fallbackNames) > 0 {
-		w := min(cfg.workers, len(fallbackNames))
-		stdLog.Info("Falling back to find-by-value (propertyName) for %d %s (workers=%d)...",
-			len(fallbackNames), plural(len(fallbackNames), "name", "names"), w)
-
-		fbCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		rl := rateLimitGuard{cancel: cancel}
-
-		results := runPool(fbCtx, cfg.workers, fallbackNames, func(c context.Context, name string) hostnameQueryResult {
-			items, err := client.SearchPropertyByName(c, name)
-			if err != nil || allowedGroups == nil {
-				return hostnameQueryResult{pattern: name, items: items, err: err}
-			}
-			filtered := make([]PropertyItem, 0, len(items))
-			for _, item := range items {
-				if allowedGroups[item.GroupID] {
-					filtered = append(filtered, item)
-				}
-			}
-			return hostnameQueryResult{pattern: name, items: filtered}
-		})
-
-		for res := range results {
-			if res.err != nil {
-				if rl.handle(res.err) {
-					continue
-				}
-				stdLog.Warn("Failed to search %q: %v", res.pattern, res.err)
-				continue
-			}
-			if len(res.items) == 0 {
-				stdLog.Warn("No match found for %q", res.pattern)
-				continue
-			}
-			for _, item := range res.items {
-				discovered[item.PropertyID] = item
-			}
-		}
-
-		if rl.err != nil {
-			return nil, rl.err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
+			stdLog.Warn("No match found for %q (searched active hostnames; use -p/--property to search by property name, including inactive properties)", pat)
 		}
 	}
 
@@ -425,32 +437,19 @@ func discoverProperties(
 		return nil, nil
 	}
 
-	// Resolve versions: explicit -V <N> (download mode) or items from find-by-value already have version info;
+	// Resolve versions: explicit -V <N> (download mode) does not need version lookup;
 	// remaining items are resolved in batches per unique (groupId, contractId).
 	targetsByID := make(map[string]PropertyTarget, len(discovered))
 	needByID := make(map[string]PropertyItem)
 	scopeSet := make(map[GroupScope]bool)
 
 	for _, item := range discovered {
-		if cfg.listOnly {
-			if item.HasVersionInfo() {
-				targetsByID[item.PropertyID] = targetFromItem(item, 0)
-			} else {
-				needByID[item.PropertyID] = item
-				scopeSet[GroupScope{GroupID: item.GroupID, ContractID: item.ContractID}] = true
-			}
+		if !cfg.listOnly && cfg.version.Mode == VersionExplicit {
+			targetsByID[item.PropertyID] = targetFromItem(item, cfg.version.Explicit)
 			continue
 		}
-		if cfg.version.Mode == VersionExplicit || item.HasVersionInfo() {
-			if ver, ok := ResolveVersion(item, cfg.version); ok {
-				targetsByID[item.PropertyID] = targetFromItem(item, ver)
-			} else {
-				stdLog.Warn("Property %q has no %s version", item.PropertyName, cfg.version.String())
-			}
-		} else {
-			needByID[item.PropertyID] = item
-			scopeSet[GroupScope{GroupID: item.GroupID, ContractID: item.ContractID}] = true
-		}
+		needByID[item.PropertyID] = item
+		scopeSet[GroupScope{GroupID: item.GroupID, ContractID: item.ContractID}] = true
 	}
 
 	if len(scopeSet) > 0 {
@@ -504,7 +503,8 @@ func discoverProperties(
 				}
 				ver, ok := ResolveVersion(item, cfg.version)
 				if !ok {
-					stdLog.Warn("Property %q has no %s version", item.PropertyName, cfg.version.String())
+					stdLog.Warn("Property %q has no %s version (available: %s)",
+						item.PropertyName, cfg.version.String(), FormatAvailableVersions(item))
 					continue
 				}
 				targetsByID[item.PropertyID] = targetFromItem(item, ver)
@@ -523,13 +523,177 @@ func discoverProperties(
 	for _, t := range targetsByID {
 		targets = append(targets, t)
 	}
-	slices.SortFunc(targets, func(a, b PropertyTarget) int {
-		if c := cmp.Compare(a.PropertyName, b.PropertyName); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.PropertyID, b.PropertyID)
-	})
+	sortTargets(targets)
 	return targets, nil
+}
+
+func discoverByPropertyName(
+	ctx context.Context,
+	client *PapiClient,
+	cfg config,
+	bar *progressbar.ProgressBar,
+) ([]PropertyTarget, error) {
+	needsGroupScan := len(cfg.patterns) == 0 || slices.ContainsFunc(cfg.patterns, HasWildcard)
+
+	// Fast path: exact property name(s) only -> POST /papi/v1/search/find-by-value.
+	if !needsGroupScan {
+		_, allowedGroups, err := resolveOptionalGroup(ctx, client, cfg.groupFilter, false, bar)
+		if err != nil {
+			return nil, err
+		}
+
+		w := min(cfg.workers, len(cfg.patterns))
+		stdLog.Info("Searching %d %s via /papi/v1/search/find-by-value (workers=%d)...",
+			len(cfg.patterns), plural(len(cfg.patterns), "property", "properties"), w)
+
+		qCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		rl := rateLimitGuard{cancel: cancel}
+
+		results := runPool(qCtx, cfg.workers, cfg.patterns, func(c context.Context, name string) hostnameQueryResult {
+			items, err := client.SearchPropertyByName(c, name)
+			if err != nil || allowedGroups == nil {
+				return hostnameQueryResult{pattern: name, items: items, err: err}
+			}
+			filtered := make([]PropertyItem, 0, len(items))
+			for _, item := range items {
+				if allowedGroups[item.GroupID] {
+					filtered = append(filtered, item)
+				}
+			}
+			return hostnameQueryResult{pattern: name, items: filtered}
+		})
+
+		discovered := make(map[string]PropertyItem)
+		done := 0
+		for res := range results {
+			done++
+			if bar != nil {
+				bar.Describe(fmt.Sprintf("Searching properties (%d/%d)...", done, len(cfg.patterns)))
+				_ = bar.Add(1)
+			}
+			if res.err != nil {
+				if rl.handle(res.err) {
+					continue
+				}
+				stdLog.Warn("Failed to search property %q: %v", res.pattern, res.err)
+				continue
+			}
+			if len(res.items) == 0 {
+				stdLog.Warn("No match found for property %q", res.pattern)
+				continue
+			}
+			for _, item := range res.items {
+				discovered[item.PropertyID] = item
+			}
+		}
+
+		if rl.err != nil {
+			return nil, rl.err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(discovered) == 0 {
+			return nil, nil
+		}
+		return resolveTargetsFromItems(discovered, cfg), nil
+	}
+
+	// Wildcard or zero-argument property scan -> GET /papi/v1/properties per (groupId, contractId).
+	var scopes []GroupScope
+	if cfg.groupFilter != "" {
+		var err error
+		scopes, _, err = resolveOptionalGroup(ctx, client, cfg.groupFilter, true, bar)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if bar != nil {
+			bar.Describe("Fetching groups...")
+		}
+		stdLog.Info("Fetching all groups via /papi/v1/groups...")
+		var err error
+		scopes, err = client.FetchAllGroupScopes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(scopes) > defaultRateBurst {
+			estDur := time.Duration(math.Ceil(float64(len(scopes)-defaultRateBurst)/defaultRatePerSec)) * time.Second
+			stdLog.Warn("Scanning %d group/contract scopes across the account (may take ~%s+); use -g/--group to narrow the scope",
+				len(scopes), estDur)
+		}
+	}
+
+	if len(scopes) == 0 {
+		return nil, nil
+	}
+
+	w := min(cfg.workers, len(scopes))
+	stdLog.Info("Scanning properties across %d %s (workers=%d)...",
+		len(scopes), plural(len(scopes), "group/contract scope", "group/contract scopes"), w)
+
+	sCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rl := rateLimitGuard{cancel: cancel}
+
+	results := runPool(sCtx, cfg.workers, scopes, func(c context.Context, sc GroupScope) groupPropsResult {
+		items, err := client.FetchGroupProperties(c, sc)
+		return groupPropsResult{scope: sc, items: items, err: err}
+	})
+
+	discovered := make(map[string]PropertyItem)
+	matchedPattern := make(map[string]bool, len(cfg.patterns))
+	done := 0
+	for res := range results {
+		done++
+		if bar != nil {
+			bar.Describe(fmt.Sprintf("Scanning properties (%d/%d groups)...", done, len(scopes)))
+			_ = bar.Add(1)
+		}
+		if res.err != nil {
+			if rl.handle(res.err) {
+				continue
+			}
+			stdLog.Warn("Failed to fetch properties for %s/%s: %v", res.scope.GroupID, res.scope.ContractID, res.err)
+			continue
+		}
+
+		for _, item := range res.items {
+			if len(cfg.patterns) == 0 {
+				discovered[item.PropertyID] = item
+				continue
+			}
+			matched := false
+			for _, pat := range cfg.patterns {
+				if MatchWildcard(pat, item.PropertyName) {
+					matchedPattern[pat] = true
+					matched = true
+				}
+			}
+			if matched {
+				discovered[item.PropertyID] = item
+			}
+		}
+	}
+
+	if rl.err != nil {
+		return nil, rl.err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, pat := range cfg.patterns {
+		if !matchedPattern[pat] {
+			stdLog.Warn("No match found for property %q", pat)
+		}
+	}
+
+	if len(discovered) == 0 {
+		return nil, nil
+	}
+	return resolveTargetsFromItems(discovered, cfg), nil
 }
 
 func targetFromItem(item PropertyItem, ver int) PropertyTarget {
@@ -836,6 +1000,9 @@ func run(ctx context.Context, cfg config) error {
 	}
 
 	filterDisplay := "* (all active hostnames)"
+	if cfg.propertySearch {
+		filterDisplay = "* (all properties)"
+	}
 	if len(cfg.patterns) > 0 {
 		filterDisplay = strings.Join(cfg.patterns, ", ")
 	}
@@ -854,6 +1021,7 @@ func run(ctx context.Context, cfg config) error {
 	if cfg.groupFilter != "" {
 		stdLog.Info("  Group        : %s", cfg.groupFilter)
 	}
+	stdLog.Info("  Search Mode  : %s", cfg.searchModeDisplay())
 	if !cfg.listOnly {
 		stdLog.Info("  Version      : %s", cfg.versionDisplay())
 	}

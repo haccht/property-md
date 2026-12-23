@@ -107,3 +107,77 @@ func TestResolveVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestMatchWildcard(t *testing.T) {
+	tests := []struct {
+		pattern string
+		value   string
+		want    bool
+	}{
+		{"", "", true},
+		{"", "a", false},
+		{"*", "", true},
+		{"*", "anything.example.com", true},
+		{"app.example.com", "app.example.com", true},
+		{"app.example.com", "APP.EXAMPLE.COM", true},
+		{"app.example.com", "api.example.com", false},
+		{"*.example.com", "app.example.com", true},
+		{"*.example.com", "a.b.example.com", true},
+		{"*.example.com", "example.com", false},
+		{"my-prop-*", "My-Prop-Prod", true},
+		{"my-prop-*", "other-prop-prod", false},
+		{"*shop*prod*", "my-shop-jp-prod-v2", true},
+		{"*shop*prod*", "my-shop-jp-stag-v2", false},
+		{"a?b", "axb", false},
+		{"a?b", "a?b", true},
+		{"path/to/*", "path/to/prop", true},
+	}
+
+	for _, tc := range tests {
+		if got := MatchWildcard(tc.pattern, tc.value); got != tc.want {
+			t.Errorf("MatchWildcard(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestFormatAvailableVersions(t *testing.T) {
+	tests := []struct {
+		name string
+		item PropertyItem
+		want string
+	}{
+		{
+			"all",
+			PropertyItem{ProductionVersion: intPtr(10), StagingVersion: intPtr(12), LatestVersion: intPtr(15)},
+			"production=v10, staging=v12, latest=v15",
+		},
+		{
+			"staging and latest",
+			PropertyItem{StagingVersion: intPtr(3), LatestVersion: intPtr(4)},
+			"staging=v3, latest=v4",
+		},
+		{
+			"prod and latest",
+			PropertyItem{ProductionVersion: intPtr(7), LatestVersion: intPtr(7)},
+			"production=v7, latest=v7",
+		},
+		{
+			"latest only",
+			PropertyItem{LatestVersion: intPtr(1)},
+			"latest=v1",
+		},
+		{
+			"none",
+			PropertyItem{},
+			"none",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatAvailableVersions(tc.item); got != tc.want {
+				t.Errorf("FormatAvailableVersions() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

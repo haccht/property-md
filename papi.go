@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -287,10 +289,10 @@ func formatRateLimitError(h http.Header) error {
 }
 
 // ResolveGroupScopes resolves a -g value into one or more GroupScopes.
-// If groupFilter starts with "grp_", it is returned as-is without calling /papi/v1/groups.
-// Otherwise, GET /papi/v1/groups is queried to match exact groupName and include contractIds.
-func (c *PapiClient) ResolveGroupScopes(ctx context.Context, groupFilter string) ([]GroupScope, error) {
-	if strings.HasPrefix(groupFilter, "grp_") {
+// When requireContracts is false and groupFilter starts with "grp_", it is returned as-is without calling /papi/v1/groups.
+// Otherwise, GET /papi/v1/groups is queried to match exact groupId (for "grp_" values) or exact groupName and include contractIds.
+func (c *PapiClient) ResolveGroupScopes(ctx context.Context, groupFilter string, requireContracts bool) ([]GroupScope, error) {
+	if !requireContracts && strings.HasPrefix(groupFilter, "grp_") {
 		return []GroupScope{{GroupID: groupFilter}}, nil
 	}
 
@@ -304,22 +306,87 @@ func (c *PapiClient) ResolveGroupScopes(ctx context.Context, groupFilter string)
 		return nil, fmt.Errorf("failed to parse groups JSON: %w", err)
 	}
 
+	matchByID := strings.HasPrefix(groupFilter, "grp_")
+	matchedGroup := false
+	seen := make(map[GroupScope]bool)
 	var scopes []GroupScope
 	for _, g := range resp.Groups.Items {
-		if g.GroupID == "" || g.GroupName != groupFilter {
+		if g.GroupID == "" {
 			continue
 		}
+		if matchByID {
+			if g.GroupID != groupFilter {
+				continue
+			}
+		} else if g.GroupName != groupFilter {
+			continue
+		}
+		matchedGroup = true
 		if len(g.ContractIDs) == 0 {
-			scopes = append(scopes, GroupScope{GroupID: g.GroupID})
+			if !requireContracts {
+				sc := GroupScope{GroupID: g.GroupID}
+				if !seen[sc] {
+					seen[sc] = true
+					scopes = append(scopes, sc)
+				}
+			}
 			continue
 		}
 		for _, cid := range g.ContractIDs {
-			scopes = append(scopes, GroupScope{GroupID: g.GroupID, ContractID: cid})
+			if cid == "" {
+				continue
+			}
+			sc := GroupScope{GroupID: g.GroupID, ContractID: cid}
+			if !seen[sc] {
+				seen[sc] = true
+				scopes = append(scopes, sc)
+			}
 		}
 	}
 	if len(scopes) == 0 {
+		if matchedGroup {
+			return nil, fmt.Errorf("group %q has no associated contracts", groupFilter)
+		}
 		return nil, fmt.Errorf("group %q not found", groupFilter)
 	}
+	return scopes, nil
+}
+
+// FetchAllGroupScopes queries GET /papi/v1/groups and returns all unique (groupId, contractId) scopes in the account.
+func (c *PapiClient) FetchAllGroupScopes(ctx context.Context) ([]GroupScope, error) {
+	body, err := c.doRequest(ctx, http.MethodGet, "/papi/v1/groups", nil, "application/json", nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch groups: %w", err)
+	}
+
+	var resp groupsResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse groups JSON: %w", err)
+	}
+
+	seen := make(map[GroupScope]bool)
+	var scopes []GroupScope
+	for _, g := range resp.Groups.Items {
+		if g.GroupID == "" {
+			continue
+		}
+		for _, cid := range g.ContractIDs {
+			if cid == "" {
+				continue
+			}
+			sc := GroupScope{GroupID: g.GroupID, ContractID: cid}
+			if !seen[sc] {
+				seen[sc] = true
+				scopes = append(scopes, sc)
+			}
+		}
+	}
+	slices.SortFunc(scopes, func(a, b GroupScope) int {
+		if c := cmp.Compare(a.GroupID, b.GroupID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ContractID, b.ContractID)
+	})
 	return scopes, nil
 }
 
