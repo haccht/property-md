@@ -29,9 +29,17 @@ func TestParseVersionSpec(t *testing.T) {
 		{"LATEST", VersionLatest, 0, false},
 		{"1", VersionExplicit, 1, false},
 		{"42", VersionExplicit, 42, false},
+		{"v10", VersionExplicit, 10, false},
+		{"V42", VersionExplicit, 42, false},
+		{" v7 ", VersionExplicit, 7, false},
 		{"active", 0, 0, true},
 		{"0", 0, 0, true},
 		{"-1", 0, 0, true},
+		{"v", 0, 0, true},
+		{"v0", 0, 0, true},
+		{"v-1", 0, 0, true},
+		{"v+10", 0, 0, true},
+		{"vv10", 0, 0, true},
 		{"invalid", 0, 0, true},
 	}
 

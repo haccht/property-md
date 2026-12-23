@@ -39,7 +39,7 @@ func (v VersionSpec) String() string {
 
 var invalidFilenameChars = regexp.MustCompile(`[/:*?"<>|\\ ]`)
 
-// ParseVersionSpec parses -V (--version) flag values: "production", "staging", "latest", or a positive integer.
+// ParseVersionSpec parses -V (--version) flag values: "production", "staging", "latest", or a positive integer (with optional "v" prefix, e.g. 10 or v10).
 // Common shorthand aliases (e.g. prod/prd/p, stage/stag/stg/s) are also accepted.
 func ParseVersionSpec(raw string) (VersionSpec, error) {
 	s := strings.TrimSpace(strings.ToLower(raw))
@@ -51,7 +51,11 @@ func ParseVersionSpec(raw string) (VersionSpec, error) {
 	case "latest":
 		return VersionSpec{Mode: VersionLatest}, nil
 	default:
-		n, err := strconv.Atoi(s)
+		numStr := strings.TrimPrefix(s, "v")
+		if strings.HasPrefix(numStr, "+") {
+			return VersionSpec{}, fmt.Errorf("invalid version %q: must be 'production', 'staging', 'latest', or a positive integer", raw)
+		}
+		n, err := strconv.Atoi(numStr)
 		if err != nil || n <= 0 {
 			return VersionSpec{}, fmt.Errorf("invalid version %q: must be 'production', 'staging', 'latest', or a positive integer", raw)
 		}
