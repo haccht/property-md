@@ -90,11 +90,14 @@ func (p PropertyItem) HasVersionInfo() bool {
 }
 
 type PropertyTarget struct {
-	PropertyID   string
-	PropertyName string
-	Version      int
-	ContractID   string
-	GroupID      string
+	PropertyID        string
+	PropertyName      string
+	Version           int
+	LatestVersion     *int
+	ProductionVersion *int
+	StagingVersion    *int
+	ContractID        string
+	GroupID           string
 }
 
 type accountHostnameItem struct {

@@ -9,7 +9,8 @@ A standalone Go CLI tool to download Akamai Property Manager XML metadata via Ak
 - **Optional Account Switch Key**:
   - Supports `--key`.
 - **Flexible Version Selection (`-V`)**:
-  - `active` (default): Active version on the selected network (`-n production` or `-n staging`).
+  - `production` (default): Active version on the production network.
+  - `staging`: Active version on the staging network.
   - `latest`: Latest version of each matched property.
   - `<number>` (e.g. `121`): Specific property version number.
 - **Fast Account-Wide Discovery**:
@@ -24,7 +25,7 @@ A standalone Go CLI tool to download Akamai Property Manager XML metadata via Ak
   - `-o -`: Write XML (or JSON) directly to `stdout` for piping (concatenates outputs when multiple properties match).
   - `-o <file>`: Write output to a specific file path.
   - `--json` (`-j`): Download Property Manager Rule Tree JSON (`/rules`) instead of compiled Edge Metadata XML.
-  - `--list` (`-l`): List matched property names and versions to `stdout` without downloading (`<property> v<ver>`, or JSON array with `-j`).
+  - `--list` (`-l`): List matched properties and their `PROD` / `STAG` / `LATEST` versions to `stdout` without downloading (table with headers, or JSON array with `-j`).
 - **Concurrent Downloads & Clean Terminal UX**:
   - Configurable worker pool (`-w`).
 
@@ -54,8 +55,7 @@ Usage: property-md [OPTIONS] [PROPERTY_OR_GLOB...]
 | `-k` | `--key` | *(unset)* | Account Switch Key (optional; e.g. `A-BC-1234567:1-2ABC`) |
 | `-e` | `--edgerc` | `~/.edgerc` | Path to `.edgerc` file |
 | `-g` | `--group` | *(unset)* | Filter by group ID (`grp_...`) or exact group name |
-| `-n` | `--network` | `production` | Target network: `production` or `staging` (used with `-V active`) |
-| `-V` | `--version` | `active` | Target version: `active`, `latest`, or a positive integer (e.g. `10`) |
+| `-V` | `--version` | `production` | Target version: `production`, `staging`, `latest`, or a positive integer (e.g. `10`) |
 | `-o` | `--output` | *(unset)* | Output file path for a single property, or `-` for `stdout` (mutually exclusive with `-d`) |
 | `-d` | `--output-dir` | `.` | Output directory for downloaded files |
 | `-j` | `--json` | `false` | Download Property Manager Rule Tree as JSON instead of XML metadata |
@@ -73,10 +73,10 @@ Download active production XML for a single property into the current directory 
 property-md -s default app.example.com
 ```
 
-Download a specific version on staging with an Account Switch Key:
+Download the active staging version with an Account Switch Key:
 
 ```bash
-property-md -s default -k "$EDGEGRID_ACCOUNT_KEY" -n staging -V 121 app.example.com
+property-md -s default -k "$EDGEGRID_ACCOUNT_KEY" -V staging app.example.com
 ```
 
 Pipe XML directly to `xmllint`:

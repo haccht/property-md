@@ -11,7 +11,8 @@ import (
 type VersionMode int
 
 const (
-	VersionActive VersionMode = iota
+	VersionProduction VersionMode = iota
+	VersionStaging
 	VersionLatest
 	VersionExplicit
 )
@@ -23,8 +24,10 @@ type VersionSpec struct {
 
 func (v VersionSpec) String() string {
 	switch v.Mode {
-	case VersionActive:
-		return "active"
+	case VersionProduction:
+		return "production"
+	case VersionStaging:
+		return "staging"
 	case VersionLatest:
 		return "latest"
 	case VersionExplicit:
@@ -36,31 +39,23 @@ func (v VersionSpec) String() string {
 
 var invalidFilenameChars = regexp.MustCompile(`[/:*?"<>|\\ ]`)
 
-// ParseVersionSpec parses -V (--version) flag values: "active", "latest", or a positive integer.
+// ParseVersionSpec parses -V (--version) flag values: "production", "staging", "latest", or a positive integer.
+// Common shorthand aliases (e.g. prod/prd/p, stage/stag/stg/s) are also accepted.
 func ParseVersionSpec(raw string) (VersionSpec, error) {
 	s := strings.TrimSpace(strings.ToLower(raw))
 	switch s {
-	case "", "active":
-		return VersionSpec{Mode: VersionActive}, nil
+	case "", "production", "prod", "prd", "p":
+		return VersionSpec{Mode: VersionProduction}, nil
+	case "staging", "stage", "stag", "stg", "s":
+		return VersionSpec{Mode: VersionStaging}, nil
 	case "latest":
 		return VersionSpec{Mode: VersionLatest}, nil
 	default:
 		n, err := strconv.Atoi(s)
 		if err != nil || n <= 0 {
-			return VersionSpec{}, fmt.Errorf("invalid version %q: must be 'active', 'latest', or a positive integer", raw)
+			return VersionSpec{}, fmt.Errorf("invalid version %q: must be 'production', 'staging', 'latest', or a positive integer", raw)
 		}
 		return VersionSpec{Mode: VersionExplicit, Explicit: n}, nil
-	}
-}
-
-// ParseNetwork validates and normalizes the -n flag value ("production" or "staging").
-func ParseNetwork(raw string) (string, error) {
-	s := strings.TrimSpace(strings.ToLower(raw))
-	switch s {
-	case "production", "staging":
-		return s, nil
-	default:
-		return "", fmt.Errorf("invalid network %q: must be 'production' or 'staging'", raw)
 	}
 }
 
@@ -69,18 +64,17 @@ func HasWildcard(pattern string) bool {
 	return strings.Contains(pattern, "*")
 }
 
-// ResolveVersion determines the target version for a property based on VersionSpec and network.
-func ResolveVersion(prop PropertyItem, spec VersionSpec, network string) (int, bool) {
+// ResolveVersion determines the target version for a property based on VersionSpec.
+func ResolveVersion(prop PropertyItem, spec VersionSpec) (int, bool) {
 	switch spec.Mode {
-	case VersionActive:
-		if network == "staging" {
-			if prop.StagingVersion != nil {
-				return *prop.StagingVersion, true
-			}
-			return 0, false
-		}
+	case VersionProduction:
 		if prop.ProductionVersion != nil {
 			return *prop.ProductionVersion, true
+		}
+		return 0, false
+	case VersionStaging:
+		if prop.StagingVersion != nil {
+			return *prop.StagingVersion, true
 		}
 		return 0, false
 	case VersionLatest:

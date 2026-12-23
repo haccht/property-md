@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/schollz/progressbar/v3"
@@ -24,7 +26,6 @@ type config struct {
 	accountKey  string
 	edgercPath  string
 	groupFilter string
-	network     string
 	version     VersionSpec
 	outputDir   string
 	outputFile  string
@@ -52,8 +53,10 @@ func (c config) formatLabel() string {
 
 func (c config) versionDisplay() string {
 	switch c.version.Mode {
-	case VersionActive:
-		return fmt.Sprintf("active (%s)", c.network)
+	case VersionProduction:
+		return "production"
+	case VersionStaging:
+		return "staging"
 	case VersionLatest:
 		return "latest"
 	case VersionExplicit:
@@ -93,7 +96,6 @@ func expandHome(p string) string {
 
 func parseCLI(args []string) (config, bool, error) {
 	var cfg config
-	var rawNetwork string
 	var rawVersion string
 	var showHelp bool
 
@@ -105,8 +107,7 @@ func parseCLI(args []string) (config, bool, error) {
 	fs.StringVarP(&cfg.accountKey, "key", "k", "", "Account Switch Key (optional; e.g. A-BC-1234567:1-2ABC)")
 	fs.StringVarP(&cfg.edgercPath, "edgerc", "e", "~/.edgerc", "Path to .edgerc file")
 	fs.StringVarP(&cfg.groupFilter, "group", "g", "", "Filter by group ID (grp_...) or exact group name")
-	fs.StringVarP(&rawNetwork, "network", "n", "production", "Target network: production or staging (used with -V active)")
-	fs.StringVarP(&rawVersion, "version", "V", "active", "Target version: active, latest, or version number (e.g. 10)")
+	fs.StringVarP(&rawVersion, "version", "V", "production", "Target version: production, staging, latest, or version number (e.g. 10)")
 	fs.StringVarP(&cfg.outputFile, "output", "o", "", "Output file path for a single property, or '-' for stdout (mutually exclusive with -d)")
 	fs.StringVarP(&cfg.outputDir, "output-dir", "d", ".", "Output directory for downloaded files")
 	fs.BoolVarP(&cfg.jsonOutput, "json", "j", false, "Download Property Manager Rule Tree as JSON instead of XML metadata")
@@ -148,12 +149,6 @@ func parseCLI(args []string) (config, bool, error) {
 	if !cfg.listOnly && fs.Changed("output") && cfg.outputFile == "" {
 		return cfg, false, fmt.Errorf("--output (-o) must not be empty")
 	}
-
-	network, err := ParseNetwork(rawNetwork)
-	if err != nil {
-		return cfg, false, err
-	}
-	cfg.network = network
 
 	verSpec, err := ParseVersionSpec(rawVersion)
 	if err != nil {
@@ -294,10 +289,16 @@ func discoverProperties(
 		stdLog.Info("Resolved group %q -> %s", cfg.groupFilter, strings.Join(labels, ", "))
 	}
 
-	// Filter by network at /papi/v1/hostnames when looking for active versions.
+	// Filter by network at /papi/v1/hostnames when targeting active production/staging versions.
+	// In list mode, query both networks so staging-only and production-only properties are both included.
 	networkFilter := ""
-	if cfg.version.Mode == VersionActive {
-		networkFilter = cfg.network
+	if !cfg.listOnly {
+		switch cfg.version.Mode {
+		case VersionProduction:
+			networkFilter = "production"
+		case VersionStaging:
+			networkFilter = "staging"
+		}
 	}
 
 	// Build (pattern, scope) jobs and execute them in parallel.
@@ -424,24 +425,27 @@ func discoverProperties(
 		return nil, nil
 	}
 
-	// Resolve versions: explicit -V <N> or items from find-by-value already have version info;
+	// Resolve versions: explicit -V <N> (download mode) or items from find-by-value already have version info;
 	// remaining items are resolved in batches per unique (groupId, contractId).
 	targetsByID := make(map[string]PropertyTarget, len(discovered))
 	needByID := make(map[string]PropertyItem)
 	scopeSet := make(map[GroupScope]bool)
 
 	for _, item := range discovered {
-		if cfg.version.Mode == VersionExplicit || item.HasVersionInfo() {
-			if ver, ok := ResolveVersion(item, cfg.version, cfg.network); ok {
-				targetsByID[item.PropertyID] = PropertyTarget{
-					PropertyID:   item.PropertyID,
-					PropertyName: item.PropertyName,
-					Version:      ver,
-					ContractID:   item.ContractID,
-					GroupID:      item.GroupID,
-				}
+		if cfg.listOnly {
+			if item.HasVersionInfo() {
+				targetsByID[item.PropertyID] = targetFromItem(item, 0)
 			} else {
-				stdLog.Warn("Property %q has no %s version on %s", item.PropertyName, cfg.version.String(), cfg.network)
+				needByID[item.PropertyID] = item
+				scopeSet[GroupScope{GroupID: item.GroupID, ContractID: item.ContractID}] = true
+			}
+			continue
+		}
+		if cfg.version.Mode == VersionExplicit || item.HasVersionInfo() {
+			if ver, ok := ResolveVersion(item, cfg.version); ok {
+				targetsByID[item.PropertyID] = targetFromItem(item, ver)
+			} else {
+				stdLog.Warn("Property %q has no %s version", item.PropertyName, cfg.version.String())
 			}
 		} else {
 			needByID[item.PropertyID] = item
@@ -494,18 +498,16 @@ func discoverProperties(
 				if _, wanted := needByID[item.PropertyID]; !wanted {
 					continue
 				}
-				ver, ok := ResolveVersion(item, cfg.version, cfg.network)
-				if !ok {
-					stdLog.Warn("Property %q has no %s version on %s", item.PropertyName, cfg.version.String(), cfg.network)
+				if cfg.listOnly {
+					targetsByID[item.PropertyID] = targetFromItem(item, 0)
 					continue
 				}
-				targetsByID[item.PropertyID] = PropertyTarget{
-					PropertyID:   item.PropertyID,
-					PropertyName: item.PropertyName,
-					Version:      ver,
-					ContractID:   item.ContractID,
-					GroupID:      item.GroupID,
+				ver, ok := ResolveVersion(item, cfg.version)
+				if !ok {
+					stdLog.Warn("Property %q has no %s version", item.PropertyName, cfg.version.String())
+					continue
 				}
+				targetsByID[item.PropertyID] = targetFromItem(item, ver)
 			}
 		}
 
@@ -522,9 +524,25 @@ func discoverProperties(
 		targets = append(targets, t)
 	}
 	slices.SortFunc(targets, func(a, b PropertyTarget) int {
+		if c := cmp.Compare(a.PropertyName, b.PropertyName); c != 0 {
+			return c
+		}
 		return cmp.Compare(a.PropertyID, b.PropertyID)
 	})
 	return targets, nil
+}
+
+func targetFromItem(item PropertyItem, ver int) PropertyTarget {
+	return PropertyTarget{
+		PropertyID:        item.PropertyID,
+		PropertyName:      item.PropertyName,
+		Version:           ver,
+		LatestVersion:     item.LatestVersion,
+		ProductionVersion: item.ProductionVersion,
+		StagingVersion:    item.StagingVersion,
+		ContractID:        item.ContractID,
+		GroupID:           item.GroupID,
+	}
 }
 
 func fetchPayload(ctx context.Context, client *PapiClient, cfg config, target PropertyTarget) ([]byte, error) {
@@ -739,36 +757,67 @@ func downloadToDir(
 	return nil
 }
 
-func printTargetList(cfg config, targets []PropertyTarget, startTime time.Time) error {
-	if cfg.jsonOutput {
+func formatOptionalVersion(v *int) string {
+	if v == nil {
+		return "-"
+	}
+	return fmt.Sprintf("v%d", *v)
+}
+
+func writeTargetList(w io.Writer, jsonOutput bool, targets []PropertyTarget) error {
+	if jsonOutput {
 		type listEntry struct {
-			PropertyName string `json:"propertyName"`
-			PropertyID   string `json:"propertyId"`
-			Version      int    `json:"version"`
-			GroupID      string `json:"groupId"`
-			ContractID   string `json:"contractId"`
+			PropertyName      string `json:"propertyName"`
+			PropertyID        string `json:"propertyId"`
+			ProductionVersion *int   `json:"productionVersion"`
+			StagingVersion    *int   `json:"stagingVersion"`
+			LatestVersion     *int   `json:"latestVersion"`
+			GroupID           string `json:"groupId"`
+			ContractID        string `json:"contractId"`
 		}
 		entries := make([]listEntry, 0, len(targets))
 		for _, t := range targets {
 			entries = append(entries, listEntry{
-				PropertyName: t.PropertyName,
-				PropertyID:   t.PropertyID,
-				Version:      t.Version,
-				GroupID:      t.GroupID,
-				ContractID:   t.ContractID,
+				PropertyName:      t.PropertyName,
+				PropertyID:        t.PropertyID,
+				ProductionVersion: t.ProductionVersion,
+				StagingVersion:    t.StagingVersion,
+				LatestVersion:     t.LatestVersion,
+				GroupID:           t.GroupID,
+				ContractID:        t.ContractID,
 			})
 		}
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(entries); err != nil {
 			return fmt.Errorf("failed to write JSON list to stdout: %w", err)
 		}
-	} else {
-		for _, t := range targets {
-			if _, err := fmt.Fprintf(os.Stdout, "%s v%d\n", t.PropertyName, t.Version); err != nil {
-				return fmt.Errorf("failed to write list to stdout: %w", err)
-			}
+		return nil
+	}
+
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "PROPERTY\tPROD\tSTAG\tLATEST"); err != nil {
+		return fmt.Errorf("failed to write list to stdout: %w", err)
+	}
+	for _, t := range targets {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			t.PropertyName,
+			formatOptionalVersion(t.ProductionVersion),
+			formatOptionalVersion(t.StagingVersion),
+			formatOptionalVersion(t.LatestVersion),
+		); err != nil {
+			return fmt.Errorf("failed to write list to stdout: %w", err)
 		}
+	}
+	if err := tw.Flush(); err != nil {
+		return fmt.Errorf("failed to write list to stdout: %w", err)
+	}
+	return nil
+}
+
+func printTargetList(cfg config, targets []PropertyTarget, startTime time.Time) error {
+	if err := writeTargetList(os.Stdout, cfg.jsonOutput, targets); err != nil {
+		return err
 	}
 
 	elapsed := time.Since(startTime).Round(100 * time.Millisecond)
@@ -805,7 +854,9 @@ func run(ctx context.Context, cfg config) error {
 	if cfg.groupFilter != "" {
 		stdLog.Info("  Group        : %s", cfg.groupFilter)
 	}
-	stdLog.Info("  Version      : %s", cfg.versionDisplay())
+	if !cfg.listOnly {
+		stdLog.Info("  Version      : %s", cfg.versionDisplay())
+	}
 	stdLog.Info("  Format       : %s", cfg.formatDisplay())
 	stdLog.Info("  Filter       : %s", filterDisplay)
 	stdLog.Info("  Output       : %s", outputDisplay)
@@ -816,7 +867,11 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 	if len(targets) == 0 {
-		stdLog.Info("No matching properties found (version=%s)", cfg.versionDisplay())
+		if cfg.listOnly {
+			stdLog.Info("No matching properties found")
+		} else {
+			stdLog.Info("No matching properties found (version=%s)", cfg.versionDisplay())
+		}
 		return nil
 	}
 
